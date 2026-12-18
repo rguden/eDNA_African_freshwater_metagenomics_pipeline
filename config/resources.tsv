@@ -1,0 +1,52 @@
+step	array	mem	time	cpus	setup
+qc	sample	60G	02:00:00	16	module load FastQC/0.12.1-Java-11
+multiqc	none	60G	06:00:00	16	module load MultiQC/1.11-foss-2021a
+dedup	sample	60G	06:00:00	16	module load BBMap/39.01-GCC-11.3.0
+trim	sample	80G	06:00:00	16	module load fastp/1.0.1-GCC-13.3.0
+merge_reads	sample	80G	06:00:00	16	module load BBMap/39.19-GCC-12.3.0
+postqc	sample	20G	02:00:00	16	module load FastQC/0.12.1-Java-11
+read_length	sample	8G	24:00:00	1	: # gzip and awk only
+kraken_standard	sample	80G	24:00:00	16	module load Kraken2/2.1.3-gompi-2023a
+assembly_sample	sample	150G	72:00:00	12	module load MEGAHIT/1.2.9-GCCcore-13.2.0
+mapping	sample	60G	72:00:00	8	module load BBMap/39.19-GCC-12.3.0 SAMtools/1.22.1-GCC-14.2.0
+quast	sample	50G	05:00:00	8	module load QUAST/5.2.0-gfbf-2023a
+quast_summary	none	4G	00:30:00	1	: # Python helper
+coverage_coverm	sample	60G	24:00:00	8	source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/coverm_env"; set -u
+tiara_split	sample	80G	06:00:00	16	source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/tiara_env"; set -u
+remag	sample	80G	48:00:00	8	source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/remag_env"; set -u
+busco_classify	none	8G	01:00:00	1	: # Python helper
+busco_summary_sample	none	4G	00:30:00	1	: # Python helper
+quast_busco_merged	none	4G	00:30:00	1	: # Python helper
+cat_contigs	sample	120G	72:00:00	8	module load DIAMOND/2.1.11-GCC-13.3.0; source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/pyrodigal_env"; set -u; export PATH="$STAGING_ROOT/tools/CAT_pack/CAT_pack:$PATH"
+cat_mito_contigs	sample	120G	72:00:00	8	module load DIAMOND/2.1.11-GCC-13.3.0; source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/pyrodigal_env"; set -u; export PATH="$STAGING_ROOT/tools/CAT_pack/CAT_pack:$PATH"
+bat_bins	sample	100G	24:00:00	8	module load DIAMOND/2.1.11-GCC-13.3.0; source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/pyrodigal_env"; set -u; export PATH="$STAGING_ROOT/tools/CAT_pack/CAT_pack:$PATH"
+cat_contigs_summary_structured	none	16G	02:00:00	1	: # Python helper
+cat_mito_summary_structured	none	16G	02:00:00	1	: # Python helper
+bat_bins_summary_structured	none	16G	02:00:00	1	: # Python helper
+bat_prok_summary_structured	none	16G	02:00:00	1	: # Python helper
+cat_contigs_taxon_abundance	none	8G	01:00:00	1	: # Python helper
+euk_rank_restriction	none	8G	01:00:00	1	: # Python helper
+drep_prok	sample	120G	48:00:00	24	source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/drep_env"; set -u
+mag_catalogue	none	120G	48:00:00	24	source "$CONDA_SH"; set +u; conda activate "$ENV_ROOT/drep_env"; set -u
+depth_match	pair	180G	24:00:00	36	: # seqkit env and MEGAHIT/QUAST modules are loaded by the step
+depth_match_summary	none	4G	00:30:00	1	: # Python helper
+singlem	sample	64G	24:00:00	16	: # the step activates $ENV_ROOT/singlem_env
+readclass_prep	pair	16G	06:00:00	8	: # uses $ENV_ROOT/seqkit_env and sourmash_env binaries
+kaiju_db	none	600G	72:00:00	36	: # set KAIJU_DB_MODE=convert, bwt, fmi (three submissions)
+kaiju	none	600G	24:00:00	36	: # uses $ENV_ROOT/kaiju_env binaries
+sourmash_refs	none	64G	48:00:00	32	: # uses $ENV_ROOT/sourmash_env binaries
+sourmash_gather	sample	64G	12:00:00	4	: # uses $ENV_ROOT/sourmash_env binaries
+sourmash_gather_summary	none	8G	01:00:00	1	: # Python helper
+sourmash_compare	none	32G	04:00:00	8	: # uses $ENV_ROOT/sourmash_env binaries
+eukprot_build	none	64G	12:00:00	4	: # the step activates $ENV_ROOT/eukulele_env
+eukulele	sample	64G	24:00:00	16	: # the step activates $ENV_ROOT/eukulele_env
+midori_db	none	16G	04:00:00	2	: # the step activates $ENV_ROOT/mito_env for makeblastdb
+mito_markers	sample	16G	04:00:00	8	: # the step activates $ENV_ROOT/mito_env (BLAST+)
+orf_identity	none	32G	12:00:00	1	: # Python helper
+chordata_query	none	32G	12:00:00	16	: # BLAST+ (dustmasker) and RepeatMasker envs are activated by the step
+vert_panel_build	none	64G	24:00:00	4	: # needs internet access and about 400 GB free space
+vert_panel_gate	none	64G	24:00:00	16	: # the step activates $ENV_ROOT/mito_env (BLAST+)
+vert_colinearity	none	64G	12:00:00	16	: # the step activates $ENV_ROOT/mito_env (BLAST+)
+chordata_blastn	2	120G	72:00:00	36	: # task 1 megablast, task 2 dc-megablast, against NCBI nt
+chordata_blastx	none	180G	48:00:00	36	: # DIAMOND module loaded by the step
+chordata_seqidist	2	120G	72:00:00	36	: # task 1 150 bp pieces, task 2 whole contigs, against NCBI nt
