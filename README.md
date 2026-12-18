@@ -418,7 +418,7 @@ Interpret fragmentation effects separately at the read, assembly, genome-recover
 
 This workflow was developed by Rodgee Mae Guden for shotgun metagenomic eDNA analyses of African freshwater systems in collaboration with KU Leuven and the Royal Museum for Central Africa.
 
-The workflow and documentation are licensed under the **Creative Commons Attribution 4.0 International Licence (CC BY 4.0)**; see [`LICENSE`](LICENSE). Users may share and adapt the material with appropriate credit, a licence link, and an indication of modifications. External tools and databases retain their respective licences and terms.
+The workflow and documentation are released under the **Creative Commons Zero v1.0 Universal (CC0 1.0)** public domain dedication; see [`LICENSE`](LICENSE). Users may copy, modify and distribute the material without asking permission; citation of the archived release is appreciated. External tools and databases retain their respective licences and terms.
 
 When using or adapting this workflow, cite the associated Figshare repository, archived pipeline version, or related publication.
 
