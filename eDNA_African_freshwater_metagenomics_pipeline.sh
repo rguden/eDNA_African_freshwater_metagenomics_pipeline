@@ -27,6 +27,89 @@ log() {
 # Use error trap
 trap 'log "ERROR: Pipeline failed at line $LINENO"; exit 1' ERR
 
+# ----------------- HELPER SCRIPTS AND SHARED SETTINGS -----------------
+# Python helpers live in scripts/ next to this file (standard library only).
+# Under sbatch, BASH_SOURCE can point to a spool copy: the generated job
+# wrappers therefore export PIPELINE_HOME explicitly.
+PIPELINE_HOME="${PIPELINE_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+HELPER_DIR="${HELPER_DIR:-$PIPELINE_HOME/scripts}"
+CONFIG_DIR="${CONFIG_DIR:-$PIPELINE_HOME/config}"
+PYTHON="${PYTHON:-python3}"
+
+# Software and databases on the KU Leuven VSC staging area (override per run).
+STAGING_ROOT="${STAGING_ROOT:-/staging/leuven/stg_00100/Rodgee}"
+SHARED_DB_ROOT="${SHARED_DB_ROOT:-/staging/leuven/stg_00100/caves/databases}"
+CONDA_SH="${CONDA_SH:-$STAGING_ROOT/miniforge3/etc/profile.d/conda.sh}"
+ENV_ROOT="${ENV_ROOT:-$STAGING_ROOT/conda_envs}"
+CAT_DB_ROOT="${CAT_DB_ROOT:-$STAGING_ROOT/databases/CAT/20241212_CAT_nr_website}"
+CAT_TAX="${CAT_TAX:-$CAT_DB_ROOT/tax}"
+
+# Field blank(s): processed like every library, but flagged and never counted as a pair.
+# Library IDs are matched exactly (S24 is not S241; S2 is not S21).
+BLANK_SAMPLES="${BLANK_SAMPLES-S5,S247}"
+BLANK_PAIRS="${BLANK_PAIRS-C-08}"
+
+run_py() {
+    local script="$1"; shift
+    [[ -f "$HELPER_DIR/$script" ]] || { log "ERROR: helper script not found: $HELPER_DIR/$script"; return 1; }
+    "$PYTHON" "$HELPER_DIR/$script" "$@"
+}
+
+# Activate a conda environment from $ENV_ROOT (or an absolute path).
+use_env() {
+    local env="$1"
+    [[ "$env" == /* ]] || env="$ENV_ROOT/$env"
+    [[ -d "$env" ]] || { log "ERROR: conda environment not found: $env"; return 1; }
+    [[ -f "$CONDA_SH" ]] || { log "ERROR: conda.sh not found: $CONDA_SH"; return 1; }
+    set +u; source "$CONDA_SH"; conda activate "$env"; set -u
+}
+leave_env() { set +u; conda deactivate 2>/dev/null || true; set -u; }
+
+# Load an environment module when the module system exists (it is absent in tests).
+load_module() {
+    if type module &>/dev/null; then
+        module load "$@"
+    else
+        log "WARNING: no module command; expecting $* on PATH"
+    fi
+}
+
+require_tools() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null || { log "ERROR: $tool not found on PATH"; return 1; }
+    done
+}
+
+# Library for this task: SAMPLE/TARGET_SAMPLE, else the N-th library of the metadata
+# (sorted, as the job generator sizes its arrays).
+pick_sample() {
+    SAMPLE="${TARGET_SAMPLE:-${SAMPLE:-}}"
+    if [[ -z "$SAMPLE" ]]; then
+        [[ "${SLURM_ARRAY_TASK_ID:-}" =~ ^[0-9]+$ ]] || {
+            log "ERROR: $STEP needs SAMPLE/TARGET_SAMPLE or a SLURM array index"; exit 1; }
+        SAMPLE=$(run_py pipeline_meta.py --metadata "$METADATA" pick-sample "$SLURM_ARRAY_TASK_ID")
+    fi
+    [[ "$SAMPLE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { log "ERROR: invalid sample: $SAMPLE"; exit 1; }
+}
+
+# Pair for this task: PAIR (e.g. C-02), else the N-th pair of the metadata.
+# Sets PAIR, STD_LIB (standard arm, -L) and RED_LIB (reduced arm, -S).
+pick_pair() {
+    local line
+    if [[ -n "${PAIR:-}" ]]; then
+        line=$(run_py pipeline_meta.py --metadata "$METADATA" pairs | awk -F'\t' -v p="$PAIR" '$1 == p')
+    else
+        [[ "${SLURM_ARRAY_TASK_ID:-}" =~ ^[0-9]+$ ]] || {
+            log "ERROR: $STEP needs PAIR or a SLURM array index"; exit 1; }
+        line=$(run_py pipeline_meta.py --metadata "$METADATA" pick-pair "$SLURM_ARRAY_TASK_ID")
+    fi
+    [[ -n "$line" ]] || { log "ERROR: pair not found in metadata: ${PAIR:-index $SLURM_ARRAY_TASK_ID}"; exit 1; }
+    IFS=$'\t' read -r PAIR STD_LIB RED_LIB <<< "$line"
+}
+
+is_forced() { [[ "${FORCE:-0}" == 1 || "${FORCE:-0}" == true ]]; }
+
 # ------------------------------------------------------------
 # Parse steps
 # ------------------------------------------------------------
@@ -298,7 +381,7 @@ shopt -s nullglob
 THREADS="${THREADS:-1}"
 
 module --force purge
-module load cluster/genius/batch
+module load "cluster/${SLURM_CLUSTER_NAME:-wice}/batch"
 module load fastp/1.0.1-GCC-13.3.0
 
 DEDUP_DIR="$OUTPUT_DIR/dedup"
@@ -554,7 +637,7 @@ log "Threads: $THREADS"
 
 # -------------------- MODULES --------------------
 module --force purge
-module load cluster/genius/batch
+module load "cluster/${SLURM_CLUSTER_NAME:-wice}/batch"
 module load FastQC
 
 # -------------------- GET SAMPLE LIST --------------------
@@ -1436,163 +1519,13 @@ log "Report: $OUTDIR/report.txt"
 # QUAST SUMMARY (MERGE ALL SAMPLES INTO TSV)
 # ============================================================
 quast_summary)
-
-set -euo pipefail
-shopt -s nullglob
-
-QUAST_DIR="$OUTPUT_DIR/quast"
-META="/staging/leuven/stg_00100/Rodgee/caves_data/metadata/biological_metadata.tsv"
-OUT="$QUAST_DIR/quast_summary.tsv"
-
-mkdir -p "$QUAST_DIR"
-
-log "Creating QUAST summary table"
-
-# ============================================================
-# INPUT CHECKS
-# ============================================================
-
-[[ -d "$QUAST_DIR" ]] || {
-    log "ERROR: QUAST directory not found:"
-    log "$QUAST_DIR"
-    exit 1
-}
-
-[[ -s "$META" ]] || {
-    log "ERROR: Metadata file not found or empty:"
-    log "$META"
-    exit 1
-}
-
-# ============================================================
-# HEADER
-# ============================================================
-
-printf "sample\tsample_code\tincubation\tn_contigs\ttotal_length\tN50\tGC\n" > "$OUT"
-
-# ============================================================
-# FIND REPORTS
-# ============================================================
-
-mapfile -t REPORTS < <(
-    find "$QUAST_DIR" \
-        -mindepth 2 \
-        -maxdepth 2 \
-        -type f \
-        -name "report.txt" \
-        | sort
-)
-
-NREPORTS=${#REPORTS[@]}
-
-log "QUAST reports detected: $NREPORTS"
-
-if (( NREPORTS == 0 )); then
-    log "ERROR: No QUAST report.txt files found"
-    exit 1
-fi
-
-# ============================================================
-# LOOP THROUGH SAMPLES
-# ============================================================
-
-NWRITTEN=0
-
-for REPORT in "${REPORTS[@]}"; do
-
-    SAMPLE=$(basename "$(dirname "$REPORT")")
-
-    log "Processing: $SAMPLE"
-
-    # --------------------------------------------------------
-    # METADATA
-    # --------------------------------------------------------
-
-    INC="NA"
-    CODE="NA"
-
-    META_LINE=$(awk -F'\t' -v s="$SAMPLE" '
-        $1 == s {
-            print $2 "\t" $3
-            exit
-        }
-    ' "$META")
-
-    if [[ -n "$META_LINE" ]]; then
-        IFS=$'\t' read -r INC CODE <<< "$META_LINE"
-    else
-        log "WARNING: No metadata found for $SAMPLE"
-    fi
-
-    # --------------------------------------------------------
-    # QUAST METRICS
-    # --------------------------------------------------------
-
-    ncontigs=$(awk '
-        /^# contigs \(>= 0 bp\)/ {
-            print $NF
-            exit
-        }
-    ' "$REPORT")
-
-    totlen=$(awk '
-        /^Total length \(>= 0 bp\)/ {
-            print $NF
-            exit
-        }
-    ' "$REPORT")
-
-    n50=$(awk '
-        /^N50[[:space:]]/ {
-            print $NF
-            exit
-        }
-    ' "$REPORT")
-
-    gc=$(awk '
-        /^GC \(%\)/ {
-            print $NF
-            exit
-        }
-    ' "$REPORT")
-
-    # --------------------------------------------------------
-    # DEFAULT TO NA IF METRIC IS ABSENT
-    # --------------------------------------------------------
-
-    ncontigs="${ncontigs:-NA}"
-    totlen="${totlen:-NA}"
-    n50="${n50:-NA}"
-    gc="${gc:-NA}"
-
-    # --------------------------------------------------------
-    # WRITE OUTPUT
-    # --------------------------------------------------------
-
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-        "$SAMPLE" \
-        "$CODE" \
-        "$INC" \
-        "$ncontigs" \
-        "$totlen" \
-        "$n50" \
-        "$gc" \
-        >> "$OUT"
-
-    ((NWRITTEN+=1))
-
-done
-
-# ============================================================
-# SUMMARY
-# ============================================================
-
-log "Created QUAST summary:"
-log "$OUT"
-
-log "Samples written: $NWRITTEN"
-
-;;
+    # One row per sample from quast/<sample>/report.txt; sample_code and incubation from $METADATA.
+    log "Building QUAST summary table"
+    run_py assembly_tables.py quast-summary \
+        --quast-dir "$OUTPUT_DIR/quast" \
+        --metadata "$METADATA" \
+        --out "$OUTPUT_DIR/quast/quast_summary.tsv"
+    ;;
 
 # ============================================================
 # PER-SAMPLE COVERAGE (COVERM — ARRAY OR SINGLE-SAMPLE)
@@ -7401,205 +7334,35 @@ log "BUSCO step completed"
 ### BUSCO CLASSIFICATION (EUK MAG QUALITY)
 # ============================================================
 busco_classify)
-
-set -euo pipefail
-shopt -s nullglob
-
-log "Starting BUSCO classification step"
-
-BUSCO_DIR="$OUTPUT_DIR/busco"
-REMAG_DIR="$OUTPUT_DIR/remag"
-
-CLASS_DIR="$OUTPUT_DIR/busco_classified"
-SUMMARY="$CLASS_DIR/busco_summary.tsv"
-
-mkdir -p "$CLASS_DIR"/{HQ,MQ,LQ}
-
-# -------------------- INIT SUMMARY --------------------
-echo -e "Sample\tBin\tCompleteness\tSingle\tDuplicated\tFragmented\tMissing\tCategory" > "$SUMMARY"
-
-# -------------------- COLLECT BUSCO FILES --------------------
-mapfile -t BUSCO_FILES < <(
-    for f in "$BUSCO_DIR"/*/short_summary.*.txt; do
-        [[ -s "$f" ]] && echo "$f"
-    done
-)
-
-N=${#BUSCO_FILES[@]}
-log "Detected BUSCO summaries: $N"
-
-[[ "$N" -gt 0 ]] || {
-    log "ERROR: No BUSCO results found"
-    exit 1
-}
-
-# -------------------- PARSE --------------------
-for FILE in "${BUSCO_FILES[@]}"; do
-
-    DIR=$(dirname "$FILE")
-    PREFIX=$(basename "$DIR")
-
-    SAMPLE="${PREFIX%%_*}"
-    BIN_NAME="${PREFIX#*_}"
-
-    BIN="$REMAG_DIR/$SAMPLE/bins/${BIN_NAME}.fa"
-
-    # -------------------- EXTRACT METRICS --------------------
-    LINE=$(grep "C:" "$FILE" || true)
-
-    [[ -n "$LINE" ]] || {
-        log "WARNING: Could not parse BUSCO line for $PREFIX"
-        continue
-    }
-
-    C=$(echo "$LINE" | sed -E 's/.*C:([0-9.]+)%.*/\1/')
-    S=$(echo "$LINE" | sed -E 's/.*S:([0-9.]+)%.*/\1/')
-    D=$(echo "$LINE" | sed -E 's/.*D:([0-9.]+)%.*/\1/')
-    F=$(echo "$LINE" | sed -E 's/.*F:([0-9.]+)%.*/\1/')
-    M=$(echo "$LINE" | sed -E 's/.*M:([0-9.]+)%.*/\1/')
-
-    # -------------------- CLASSIFICATION (CORRECT) --------------------
-    CATEGORY=$(awk -v c="$C" -v d="$D" 'BEGIN {
-        if (c >= 90 && d <= 5) print "HQ";
-        else if (c >= 50 && d <= 10) print "MQ";
-        else print "LQ";
-    }')
-
-    # -------------------- WRITE SUMMARY --------------------
-    echo -e "${SAMPLE}\t${BIN_NAME}\t${C}\t${S}\t${D}\t${F}\t${M}\t${CATEGORY}" >> "$SUMMARY"
-
-    # -------------------- COPY BIN --------------------
-    if [[ -s "$BIN" ]]; then
-        cp "$BIN" "$CLASS_DIR/$CATEGORY/${SAMPLE}_${BIN_NAME}.fa"
-    else
-        log "WARNING: Bin not found for $PREFIX"
-    fi
-
-done
-
-# -------------------- SUMMARY COUNTS --------------------
-HQ=$(find "$CLASS_DIR/HQ" -name "*.fa" 2>/dev/null | wc -l)
-MQ=$(find "$CLASS_DIR/MQ" -name "*.fa" 2>/dev/null | wc -l)
-LQ=$(find "$CLASS_DIR/LQ" -name "*.fa" 2>/dev/null | wc -l)
-
-log "Classification summary:"
-log "HQ bins: $HQ"
-log "MQ bins: $MQ"
-log "LQ bins: $LQ"
-
-log "Summary table: $SUMMARY"
-
-;;
+    # HQ: C >= 90 and D <= 5; MQ: C >= 50 and D <= 10; otherwise LQ. Bins are copied per class.
+    log "Starting BUSCO classification step"
+    run_py assembly_tables.py busco-classify \
+        --busco-dir "$OUTPUT_DIR/busco" \
+        --remag-dir "$OUTPUT_DIR/remag" \
+        --out-dir "$OUTPUT_DIR/busco_classified"
+    ;;
 
 # ============================================================
 # BUSCO SUMMARY PER SAMPLE (AGGREGATED)
 # ============================================================
 busco_summary_sample)
-
-set -euo pipefail
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-BUSCO="$OUTPUT_DIR/busco_classified/busco_summary.tsv"
-OUT="$OUTPUT_DIR/busco_classified/busco_summary_per_sample.tsv"
-
-log "Creating BUSCO per-sample summary"
-
-awk '
-BEGIN {
-    FS="\t"; OFS="\t"
-}
-
-NR==1 { next }
-
-{
-    sample = $1
-
-    comp[sample] += $3
-    frag[sample] += $6
-    miss[sample] += $7
-
-    n[sample]++
-}
-
-END {
-    print "sample","mean_completeness","mean_fragmented","mean_missing","n_bins"
-
-    for (s in comp) {
-        print s,
-              comp[s]/n[s],
-              frag[s]/n[s],
-              miss[s]/n[s],
-              n[s]
-    }
-}
-' "$BUSCO" > "$OUT"
-
-log "Created: $OUT"
-
-;;
+    log "Creating BUSCO per-sample summary"
+    run_py assembly_tables.py busco-per-sample \
+        --busco "$OUTPUT_DIR/busco_classified/busco_summary.tsv" \
+        --out "$OUTPUT_DIR/busco_classified/busco_summary_per_sample.tsv"
+    ;;
 
 # ============================================================
 # MERGE QUAST + BUSCO (PER SAMPLE)
 # ============================================================
 quast_busco_merged)
-
-set -euo pipefail
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-QUAST="$OUTPUT_DIR/quast/quast_summary.tsv"
-BUSCO="$OUTPUT_DIR/busco_classified/busco_summary_per_sample.tsv"
-OUT="$OUTPUT_DIR/quast/quast_busco_merged.tsv"
-
-log "Merging QUAST + BUSCO (final robust)"
-
-# -------------------- PREP FILES --------------------
-# remove headers + sort by sample
-tail -n +2 "$QUAST" | sort -k1,1 > tmp.quast
-tail -n +2 "$BUSCO" | sort -k1,1 > tmp.busco
-
-# -------------------- JOIN + CLEAN --------------------
-join -t $'\t' -a1 -e "NA" -o auto tmp.quast tmp.busco \
-| awk '
-BEGIN {
-    FS="\t"; OFS="\t"
-
-    print "sample","sample_code","incubation",
-          "n_contigs","total_length","N50","GC",
-          "mean_completeness","mean_fragmented","mean_missing","n_bins"
-}
-
-{
-    # -------------------- QUAST --------------------
-    sample     = $1
-    code       = $2
-    incub      = $3
-    contigs    = $4
-    totlen     = $5
-    N50        = $6
-    GC         = $7
-
-    # -------------------- BUSCO (SAFE NUMERIC) --------------------
-    comp = ($8  == "NA" || $8  == "" ? 0 : $8  + 0)
-    frag = ($9  == "NA" || $9  == "" ? 0 : $9  + 0)
-    miss = ($10 == "NA" || $10 == "" ? 0 : $10 + 0)
-    bins = ($11 == "NA" || $11 == "" ? 0 : $11 + 0)
-
-    # -------------------- PRINT CLEAN --------------------
-    printf "%s\t%s\t%s\t%d\t%d\t%d\t%.2f\t%.6f\t%.6f\t%.6f\t%d\n",
-           sample, code, incub,
-           contigs, totlen, N50, GC,
-           comp, frag, miss, bins
-}
-' > "$OUT"
-
-# -------------------- CLEAN --------------------
-rm -f tmp.quast tmp.busco
-
-log "Created: $OUT"
-
-;;
+    # Left join on sample: samples without BUSCO bins get 0.
+    log "Merging QUAST and BUSCO summaries"
+    run_py assembly_tables.py quast-busco-merge \
+        --quast "$OUTPUT_DIR/quast/quast_summary.tsv" \
+        --busco "$OUTPUT_DIR/busco_classified/busco_summary_per_sample.tsv" \
+        --out "$OUTPUT_DIR/quast/quast_busco_merged.tsv"
+    ;;
 
 
 # ============================================================
@@ -10407,800 +10170,859 @@ log "Finished RAT structured summary (prok)"
 # ============================================================
 ### CAT SUMMARY (STRUCTURED TAXONOMIC RANKS — CONTIG LEVEL)
 # ============================================================
-cat_contigs_summary_structured)
-
-set -euo pipefail
-shopt -s nullglob
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-log "Starting CAT structured summary step"
-
-CAT_DIR="$OUTPUT_DIR/cat_contigs"
-SUMMARY_DIR="$OUTPUT_DIR/cat_contigs_summary"
-LOG_DIR="$OUTPUT_DIR/logs/cat_contigs_summary"
-
-CAT_TAX="${CAT_TAX:-/staging/leuven/stg_00100/Rodgee/databases/CAT/20241212_CAT_nr_website/tax}"
-
-NAMES="$CAT_TAX/names.dmp"
-NODES="$CAT_TAX/nodes.dmp"
-
-# Optional: allow overwrite
-FORCE="${FORCE:-false}"
-
-mkdir -p "$SUMMARY_DIR" "$LOG_DIR"
-
-# -------------------- CHECK --------------------
-[[ -s "$NAMES" ]] || { log "ERROR: names.dmp missing"; exit 1; }
-[[ -s "$NODES" ]] || { log "ERROR: nodes.dmp missing"; exit 1; }
-
-# ============================================================
-# BUILD LOOKUP TABLES (REUSE IF EXISTS)
-# ============================================================
-
-if [[ ! -s "$SUMMARY_DIR/taxid2name.tsv" ]]; then
-    log "Building taxid2name.tsv"
-    awk -F"\t\\|\t" '
-    {
-        gsub("\t\\|","")
-        if ($4 == "scientific name") {
-            print $1 "\t" $2
-        }
-    }
-    ' "$NAMES" > "$SUMMARY_DIR/taxid2name.tsv"
-fi
-
-if [[ ! -s "$SUMMARY_DIR/taxid2rank.tsv" ]]; then
-    log "Building taxid2rank.tsv"
-    awk -F"\t\\|\t" '
-    {
-        gsub("\t\\|","")
-        print $1 "\t" $3
-    }
-    ' "$NODES" > "$SUMMARY_DIR/taxid2rank.tsv"
-fi
-
-# ============================================================
-# PROCESS EACH SAMPLE
-# ============================================================
-
-for SAMPLE_DIR in "$CAT_DIR"/*; do
-
-    [[ -d "$SAMPLE_DIR" ]] || continue
-
-    SAMPLE=$(basename "$SAMPLE_DIR")
-    OUT="$SUMMARY_DIR/${SAMPLE}.taxonomy_structured.tsv"
-    TMP="$OUT.tmp"
-
-    log "----------------------------------------"
-    log "Processing $SAMPLE"
-
-    # -------------------- SKIP IF EXISTS --------------------
-    if [[ -s "$OUT" && "$FORCE" != "true" ]]; then
-        log "Skipping $SAMPLE (already processed)"
-        continue
+cat_contigs_summary_structured|cat_mito_summary_structured|bat_bins_summary_structured|bat_prok_summary_structured)
+    # One column per rank (superkingdom ... species) from the CAT/BAT taxid lineage.
+    shopt -s nullglob
+    ID_COLUMN=contig; MERGE_ALL=0; OUT_SUFFIX=taxonomy_structured.tsv; IN_PATTERN=""
+    case "$STEP" in
+        cat_contigs_summary_structured) SRC_DIR=cat_contigs; SUM_DIR=cat_contigs_summary; IN_PATTERN='*contig*classification.txt' ;;
+        cat_mito_summary_structured)    SRC_DIR=cat_mito;    SUM_DIR=cat_mito_summary;    IN_PATTERN='*mito*classification.txt'; OUT_SUFFIX=mito.taxonomy_structured.tsv ;;
+        bat_bins_summary_structured)    SRC_DIR=bat_bins;    SUM_DIR=bat_bins_summary;    ID_COLUMN=bin ;;
+        bat_prok_summary_structured)    SRC_DIR=bat_prok;    SUM_DIR=bat_prok_summary;    ID_COLUMN=bin; MERGE_ALL=1 ;;
+    esac
+    mkdir -p "$OUTPUT_DIR/$SUM_DIR"
+    [[ -s "$CAT_TAX/names.dmp" && -s "$CAT_TAX/nodes.dmp" ]] || { log "ERROR: names.dmp/nodes.dmp missing in $CAT_TAX"; exit 1; }
+    N_DONE=0
+    for SAMPLE_DIR in "$OUTPUT_DIR/$SRC_DIR"/*/; do
+        SAMPLE_DIR="${SAMPLE_DIR%/}"
+        SAMPLE=$(basename "$SAMPLE_DIR")
+        if [[ -n "$IN_PATTERN" ]]; then
+            CANDIDATES=("$SAMPLE_DIR"/$IN_PATTERN)
+            IN="${CANDIDATES[0]:-}"
+        else
+            IN="$SAMPLE_DIR/${SAMPLE}.bin2classification.txt"
+        fi
+        OUT="$OUTPUT_DIR/$SUM_DIR/${SAMPLE}.${OUT_SUFFIX}"
+        [[ -n "$IN" && -s "$IN" ]] || { log "Skipping $SAMPLE (no classification file)"; continue; }
+        if [[ -s "$OUT" ]] && ! is_forced; then
+            log "Summary exists for $SAMPLE; skipping (FORCE=1 to redo)"
+            continue
+        fi
+        run_py cat_ranks.py table --input "$IN" --taxonomy-dir "$CAT_TAX" \
+            --id-column "$ID_COLUMN" --out "$OUT"
+        N_DONE=$((N_DONE + 1))
+    done
+    log "Samples summarised: $N_DONE"
+    if (( MERGE_ALL )); then
+        run_py cat_ranks.py merge --dir "$OUTPUT_DIR/$SUM_DIR" --id-column "$ID_COLUMN" \
+            --out "$OUTPUT_DIR/$SUM_DIR/all_samples.taxonomy_structured.tsv"
     fi
-
-    # -------------------- FIND CAT OUTPUT (SAFE) --------------------
-    IN_FILES=("$SAMPLE_DIR"/*contig*classification.txt)
-
-    if [[ ${#IN_FILES[@]} -eq 0 ]]; then
-        log "Skipping $SAMPLE (no CAT output found)"
-        continue
-    fi
-
-    IN="${IN_FILES[0]}"
-
-    [[ -s "$IN" ]] || {
-        log "Skipping $SAMPLE (input empty)"
-        continue
-    }
-
-    log "Using input: $(basename "$IN")"
-
-    # -------------------- PROCESS --------------------
-    awk -F'\t' \
-        -v names="$SUMMARY_DIR/taxid2name.tsv" \
-        -v ranks="$SUMMARY_DIR/taxid2rank.tsv" '
-    BEGIN {
-        # load names
-        while ((getline < names) > 0) {
-            name[$1] = $2
-        }
-        close(names)
-
-        # load ranks
-        while ((getline < ranks) > 0) {
-            rank[$1] = $2
-        }
-        close(ranks)
-
-        OFS="\t"
-
-        print "contig","superkingdom","kingdom","phylum","class","order","family","genus","species"
-    }
-
-    NR>1 {
-
-        contig = $1
-        lineage = $4
-
-        # handle unclassified
-        if (lineage == "" || lineage == "no taxid assigned") {
-            print contig,"NA","NA","NA","NA","NA","NA","NA","NA"
-            next
-        }
-
-        split(lineage, taxids, ";")
-
-        sk="NA"; k="NA"; p="NA"; c="NA"; o="NA"; f="NA"; g="NA"; s="NA"
-
-        for (i in taxids) {
-            t = taxids[i]
-
-            r = rank[t]
-            n = name[t]
-
-            if (r == "superkingdom") sk = n
-            else if (r == "kingdom") k = n
-            else if (r == "phylum") p = n
-            else if (r == "class") c = n
-            else if (r == "order") o = n
-            else if (r == "family") f = n
-            else if (r == "genus") g = n
-            else if (r == "species") s = n
-        }
-
-        print contig, sk, k, p, c, o, f, g, s
-    }
-    ' "$IN" > "$TMP"
-
-    # -------------------- SAFE WRITE --------------------
-    if [[ -s "$TMP" ]]; then
-        mv "$TMP" "$OUT"
-        log "Created: $OUT"
-    else
-        log "WARNING: Empty output for $SAMPLE"
-        rm -f "$TMP"
-    fi
-
-done
-
-log "Finished CAT structured summary"
-;;
+    ;;
 
 # ============================================================
 ### CAT SUMMARY (STRUCTURED TAXONOMIC RANKS — MITO CONTIGS)
 # ============================================================
-cat_mito_summary_structured)
-
-set -euo pipefail
-shopt -s nullglob
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-log "Starting CAT MITO structured summary step"
-
-CAT_DIR="$OUTPUT_DIR/cat_mito"
-SUMMARY_DIR="$OUTPUT_DIR/cat_mito_summary"
-LOG_DIR="$OUTPUT_DIR/logs/cat_mito_summary"
-
-CAT_TAX="${CAT_TAX:-/staging/leuven/stg_00100/Rodgee/databases/CAT/20241212_CAT_nr_website/tax}"
-
-NAMES="$CAT_TAX/names.dmp"
-NODES="$CAT_TAX/nodes.dmp"
-
-mkdir -p "$SUMMARY_DIR" "$LOG_DIR"
-
-# -------------------- CHECK --------------------
-[[ -s "$NAMES" ]] || { log "ERROR: names.dmp missing"; exit 1; }
-[[ -s "$NODES" ]] || { log "ERROR: nodes.dmp missing"; exit 1; }
-
-# ============================================================
-# BUILD LOOKUP TABLES (REUSE IF EXISTS)
-# ============================================================
-
-if [[ ! -s "$SUMMARY_DIR/taxid2name.tsv" ]]; then
-    log "Building taxid2name.tsv"
-    awk -F"\t\\|\t" '
-    {
-        gsub("\t\\|","")
-        if ($4 == "scientific name") {
-            print $1 "\t" $2
-        }
-    }' "$NAMES" > "$SUMMARY_DIR/taxid2name.tsv"
-fi
-
-if [[ ! -s "$SUMMARY_DIR/taxid2rank.tsv" ]]; then
-    log "Building taxid2rank.tsv"
-    awk -F"\t\\|\t" '
-    {
-        gsub("\t\\|","")
-        print $1 "\t" $3
-    }' "$NODES" > "$SUMMARY_DIR/taxid2rank.tsv"
-fi
-
-# ============================================================
-# PROCESS EACH SAMPLE
-# ============================================================
-
-for SAMPLE_DIR in "$CAT_DIR"/*; do
-
-    [[ -d "$SAMPLE_DIR" ]] || continue
-
-    SAMPLE=$(basename "$SAMPLE_DIR")
-    OUT="$SUMMARY_DIR/${SAMPLE}.mito.taxonomy_structured.tsv"
-
-    log "----------------------------------------"
-    log "Processing $SAMPLE"
-
-    # -------------------- FIND CAT OUTPUT --------------------
-    IN=$(ls "$SAMPLE_DIR"/*mito*classification.txt 2>/dev/null | head -n 1)
-
-    [[ -s "$IN" ]] || {
-        log "Skipping $SAMPLE (no mito CAT output found)"
-        continue
-    }
-
-    log "Using input: $(basename "$IN")"
-
-    # -------------------- PROCESS --------------------
-    awk -F'\t' \
-        -v names="$SUMMARY_DIR/taxid2name.tsv" \
-        -v ranks="$SUMMARY_DIR/taxid2rank.tsv" '
-    BEGIN {
-        while ((getline < names) > 0) name[$1] = $2
-        close(names)
-
-        while ((getline < ranks) > 0) rank[$1] = $2
-        close(ranks)
-
-        OFS="\t"
-        print "contig","superkingdom","kingdom","phylum","class","order","family","genus","species"
-    }
-
-    NR>1 {
-
-        contig = $1
-        lineage = $4
-
-        if (lineage == "" || lineage == "no taxid assigned") {
-            print contig,"NA","NA","NA","NA","NA","NA","NA","NA"
-            next
-        }
-
-        split(lineage, taxids, ";")
-
-        sk="NA"; k="NA"; p="NA"; c="NA"; o="NA"; f="NA"; g="NA"; s="NA"
-
-        for (i in taxids) {
-            t = taxids[i]
-            r = rank[t]
-            n = name[t]
-
-            if (r == "superkingdom") sk = n
-            else if (r == "kingdom") k = n
-            else if (r == "phylum") p = n
-            else if (r == "class") c = n
-            else if (r == "order") o = n
-            else if (r == "family") f = n
-            else if (r == "genus") g = n
-            else if (r == "species") s = n
-        }
-
-        print contig, sk, k, p, c, o, f, g, s
-    }
-    ' "$IN" > "$OUT"
-
-    log "Created: $OUT"
-
-done
-
-log "Finished CAT MITO structured summary"
-;;
+# (cat_mito_summary_structured is handled together with cat_contigs_summary_structured above)
 
 # ============================================================
 ### BAT SUMMARY (STRUCTURED TAXONOMIC RANKS)
 # ============================================================
-bat_bins_summary_structured)
-
-set -euo pipefail
-shopt -s nullglob
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-log "Starting BAT structured summary step"
-
-BAT_DIR="$OUTPUT_DIR/bat_bins"
-SUMMARY_DIR="$OUTPUT_DIR/bat_bins_summary"
-LOG_DIR="$OUTPUT_DIR/logs/bat_bins_summary"
-
-CAT_TAX="${CAT_TAX:-/staging/leuven/stg_00100/Rodgee/databases/CAT/20241212_CAT_nr_website/tax}"
-
-NAMES="$CAT_TAX/names.dmp"
-NODES="$CAT_TAX/nodes.dmp"
-
-mkdir -p "$SUMMARY_DIR" "$LOG_DIR"
-
-# -------------------- CHECK --------------------
-[[ -s "$NAMES" ]] || { log "ERROR: names.dmp missing"; exit 1; }
-[[ -s "$NODES" ]] || { log "ERROR: nodes.dmp missing"; exit 1; }
-
-# ============================================================
-# BUILD LOOKUP TABLES
-# ============================================================
-
-log "Preparing taxonomy lookup tables"
-
-awk -F"\t\\|\t" '
-{
-    gsub("\t\\|","")
-    if ($4 == "scientific name") {
-        print $1 "\t" $2
-    }
-}
-' "$NAMES" > "$SUMMARY_DIR/taxid2name.tsv"
-
-awk -F"\t\\|\t" '
-{
-    gsub("\t\\|","")
-    print $1 "\t" $3
-}
-' "$NODES" > "$SUMMARY_DIR/taxid2rank.tsv"
-
-# ============================================================
-# PROCESS EACH SAMPLE
-# ============================================================
-
-for SAMPLE_DIR in "$BAT_DIR"/*; do
-
-    [[ -d "$SAMPLE_DIR" ]] || continue
-
-    SAMPLE=$(basename "$SAMPLE_DIR")
-    IN="$SAMPLE_DIR/${SAMPLE}.bin2classification.txt"
-    OUT="$SUMMARY_DIR/${SAMPLE}.taxonomy_structured.tsv"
-
-    log "Processing $SAMPLE"
-
-    [[ -s "$IN" ]] || {
-        log "Skipping $SAMPLE (no BAT output)"
-        continue
-    }
-
-    awk -F'\t' \
-        -v names="$SUMMARY_DIR/taxid2name.tsv" \
-        -v ranks="$SUMMARY_DIR/taxid2rank.tsv" '
-    BEGIN {
-        # load names
-        while ((getline < names) > 0) {
-            name[$1] = $2
-        }
-        close(names)
-
-        # load ranks
-        while ((getline < ranks) > 0) {
-            rank[$1] = $2
-        }
-        close(ranks)
-
-        OFS="\t"
-
-        print "bin","superkingdom","kingdom","phylum","class","order","family","genus","species"
-    }
-
-    NR>1 {
-
-        bin = $1
-        lineage = $4
-
-        split(lineage, taxids, ";")
-
-        # initialize
-        sk="NA"; k="NA"; p="NA"; c="NA"; o="NA"; f="NA"; g="NA"; s="NA"
-
-        for (i in taxids) {
-            t = taxids[i]
-
-            r = rank[t]
-            n = name[t]
-
-            if (r == "superkingdom") sk = n
-            else if (r == "kingdom") k = n
-            else if (r == "phylum") p = n
-            else if (r == "class") c = n
-            else if (r == "order") o = n
-            else if (r == "family") f = n
-            else if (r == "genus") g = n
-            else if (r == "species") s = n
-        }
-
-        print bin, sk, k, p, c, o, f, g, s
-    }
-    ' "$IN" > "$OUT"
-
-    log "Created: $OUT"
-
-done
-
-log "Finished structured BAT summary"
-;;
+# (bat_bins_summary_structured is handled together with cat_contigs_summary_structured above)
 
 # ============================================================
 ### BAT SUMMARY (STRUCTURED TAXONOMIC RANKS — PROK MAGS)
 # ============================================================
-bat_prok_summary_structured)
-
-set -euo pipefail
-shopt -s nullglob
-
-log() { echo "[$(date '+%F %T')] $*"; }
-
-log "Starting BAT prok structured summary step"
-
-BAT_DIR="$OUTPUT_DIR/bat_prok"
-
-SUMMARY_DIR="$OUTPUT_DIR/bat_prok_summary"
-
-LOG_DIR="$OUTPUT_DIR/logs/bat_prok_summary"
-
-CAT_TAX="${CAT_TAX:-/staging/leuven/stg_00100/Rodgee/databases/CAT/20241212_CAT_nr_website/tax}"
-
-NAMES="$CAT_TAX/names.dmp"
-
-NODES="$CAT_TAX/nodes.dmp"
-
-mkdir -p "$SUMMARY_DIR" "$LOG_DIR"
-
-# ============================================================
-# CHECK TAXONOMY FILES
-# ============================================================
-
-[[ -s "$NAMES" ]] || {
-    log "ERROR: names.dmp missing"
-    exit 1
-}
-
-[[ -s "$NODES" ]] || {
-    log "ERROR: nodes.dmp missing"
-    exit 1
-}
-
-# ============================================================
-# BUILD LOOKUP TABLES
-# ============================================================
-
-log "Preparing taxonomy lookup tables"
-
-awk -F"\t\\|\t" '
-{
-    gsub("\t\\|","")
-
-    if ($4 == "scientific name") {
-        print $1 "\t" $2
-    }
-}
-' "$NAMES" > "$SUMMARY_DIR/taxid2name.tsv"
-
-awk -F"\t\\|\t" '
-{
-    gsub("\t\\|","")
-    print $1 "\t" $3
-}
-' "$NODES" > "$SUMMARY_DIR/taxid2rank.tsv"
-
-# ============================================================
-# PROCESS EACH SAMPLE
-# ============================================================
-
-N_DONE=0
-
-for SAMPLE_DIR in "$BAT_DIR"/*; do
-
-    [[ -d "$SAMPLE_DIR" ]] || continue
-
-    SAMPLE=$(basename "$SAMPLE_DIR")
-
-    IN="$SAMPLE_DIR/${SAMPLE}.bin2classification.txt"
-
-    OUT="$SUMMARY_DIR/${SAMPLE}.taxonomy_structured.tsv"
-
-    log "----------------------------------------"
-    log "Processing sample: $SAMPLE"
-
-    # --------------------------------------------------------
-    # CHECK INPUT
-    # --------------------------------------------------------
-    [[ -s "$IN" ]] || {
-
-        log "Skipping $SAMPLE (missing BAT classification)"
-
-        continue
-    }
-
-    # --------------------------------------------------------
-    # PARSE BAT OUTPUT
-    # --------------------------------------------------------
-    awk -F'\t' \
-        -v names="$SUMMARY_DIR/taxid2name.tsv" \
-        -v ranks="$SUMMARY_DIR/taxid2rank.tsv" '
-    BEGIN {
-
-        # ----------------------------------------------------
-        # LOAD SCIENTIFIC NAMES
-        # ----------------------------------------------------
-        while ((getline < names) > 0) {
-            name[$1] = $2
-        }
-        close(names)
-
-        # ----------------------------------------------------
-        # LOAD TAXONOMIC RANKS
-        # ----------------------------------------------------
-        while ((getline < ranks) > 0) {
-            rank[$1] = $2
-        }
-        close(ranks)
-
-        OFS="\t"
-
-        print "bin","superkingdom","kingdom","phylum","class","order","family","genus","species"
-    }
-
-    NR > 1 {
-
-        bin = $1
-
-        lineage = $4
-
-        # remove spaces
-        gsub(/ /, "", lineage)
-
-        split(lineage, taxids, ";")
-
-        # initialize
-        sk="NA"
-        k="NA"
-        p="NA"
-        c="NA"
-        o="NA"
-        f="NA"
-        g="NA"
-        s="NA"
-
-        # ----------------------------------------------------
-        # ASSIGN TAXONOMIC RANKS
-        # ----------------------------------------------------
-        for (i in taxids) {
-
-            t = taxids[i]
-
-            r = rank[t]
-
-            n = name[t]
-
-            if (r == "superkingdom") sk = n
-
-            else if (r == "kingdom") k = n
-
-            else if (r == "phylum") p = n
-
-            else if (r == "class") c = n
-
-            else if (r == "order") o = n
-
-            else if (r == "family") f = n
-
-            else if (r == "genus") g = n
-
-            else if (r == "species") s = n
-        }
-
-        print bin, sk, k, p, c, o, f, g, s
-    }
-    ' "$IN" > "$OUT"
-
-    # --------------------------------------------------------
-    # VALIDATE OUTPUT
-    # --------------------------------------------------------
-    if [[ ! -s "$OUT" ]]; then
-
-        log "ERROR: Failed creating summary for $SAMPLE"
-
-        continue
-    fi
-
-    N_LINES=$(wc -l < "$OUT")
-
-    log "Created: $OUT"
-    log "Entries written: $((N_LINES - 1))"
-
-    ((++N_DONE))
-
-done
-
-# ============================================================
-# GLOBAL SUMMARY
-# ============================================================
-
-log "----------------------------------------"
-log "Samples processed successfully: $N_DONE"
-
-# ============================================================
-# MERGE ALL SAMPLES
-# ============================================================
-
-MERGED="$SUMMARY_DIR/all_samples.taxonomy_structured.tsv"
-MERGED_TMP=$(mktemp "$SUMMARY_DIR/.all_samples.taxonomy_structured.XXXXXX")
-
-log "Creating merged summary table"
-
-FIRST=1
-
-for FILE in "$SUMMARY_DIR"/*.taxonomy_structured.tsv; do
-
-    [[ "$FILE" == "$MERGED" ]] && continue
-    [[ -s "$FILE" ]] || continue
-
-    SAMPLE=$(basename "$FILE" .taxonomy_structured.tsv)
-
-    if [[ "$FIRST" -eq 1 ]]; then
-
-        awk -v sample="$SAMPLE" '
-        BEGIN { OFS="\t" }
-
-        NR==1 {
-            print "sample",$0
-            next
-        }
-
-        {
-            print sample,$0
-        }
-        ' "$FILE" > "$MERGED_TMP"
-
-        FIRST=0
-
-    else
-
-        awk -v sample="$SAMPLE" '
-        BEGIN { OFS="\t" }
-
-        NR>1 {
-            print sample,$0
-        }
-        ' "$FILE" >> "$MERGED_TMP"
-    fi
-
-done
-
-if [[ "$FIRST" -eq 1 ]]; then
-    printf 'sample\tbin\tsuperkingdom\tkingdom\tphylum\tclass\torder\tfamily\tgenus\tspecies\n' > "$MERGED_TMP"
-fi
-mv "$MERGED_TMP" "$MERGED"
-
-if [[ -s "$MERGED" ]]; then
-
-    TOTAL=$(($(wc -l < "$MERGED") - 1))
-
-    log "Merged summary created: $MERGED"
-    log "Total classified bins: $TOTAL"
-
-else
-
-    log "WARNING: merged summary not created"
-fi
-
-log "Finished BAT prok structured summary step"
-
-;;
+# (bat_prok_summary_structured is handled together with cat_contigs_summary_structured above)
 
 # ============================================================
 ### CONTIG TAXON ABUNDANCE (STRICT LEVEL, COVERAGE-WEIGHTED)
 # ============================================================
 cat_contigs_taxon_abundance)
+    # Coverage-weighted (CoverM coverage_weighted) sum per taxon at LEVEL (default superkingdom).
+    LEVEL="${LEVEL:-superkingdom}"
+    log "Running taxon abundance at level: $LEVEL"
+    run_py assembly_tables.py taxon-abundance \
+        --summary-dir "$OUTPUT_DIR/cat_contigs_summary" \
+        --coverage-dir "$OUTPUT_DIR/coverage_coverm" \
+        --level "$LEVEL" \
+        --out "$OUTPUT_DIR/cat_contigs_summary/taxon_abundance_${LEVEL}.tsv"
+    ;;
 
-set -euo pipefail
-shopt -s nullglob
 
-log() { echo "[$(date '+%F %T')] $*"; }
-
-LEVEL="${LEVEL:-superkingdom}"
-
-log "Running taxon abundance at level: $LEVEL"
-
-OUT="$OUTPUT_DIR/cat_contigs_summary/taxon_abundance_${LEVEL}.tsv"
-
-# -------------------- HEADER --------------------
-echo -e "sample\ttaxon\tabundance" > "$OUT"
 
 # ============================================================
-# LOOP SAMPLES
+### COMPATIBILITY NAME USED BY OLDER SUBMISSION WRAPPERS
 # ============================================================
-for FILE in "$OUTPUT_DIR/cat_contigs_summary"/*.taxonomy_structured.tsv; do
+coverm_prok)
+    SAMPLE="${SAMPLE:-}" OUTPUT_DIR="$OUTPUT_DIR" THREADS="$THREADS" bash "$0" -s coverage_coverm
+    ;;
 
-    SAMPLE=$(basename "$FILE" .taxonomy_structured.tsv)
-    COV_FILE="$OUTPUT_DIR/coverage_coverm/${SAMPLE}.coverage.tsv"
-
-    [[ -s "$COV_FILE" ]] || {
-        log "Skipping $SAMPLE (no coverage file)"
+# ============================================================
+### READ LENGTH DISTRIBUTION OF TRIMMED READS (per library)
+# ============================================================
+read_length)
+    shopt -s nullglob
+    TRIM_DIR="$OUTPUT_DIR/trimmed"
+    LEN_DIR="$OUTPUT_DIR/read_length"
+    mkdir -p "$LEN_DIR"
+    SAMPLE="${TARGET_SAMPLE:-${SAMPLE:-}}"
+    if [[ -z "$SAMPLE" ]]; then
+        mapfile -t READ_LENGTH_INPUTS < <(printf '%s\n' "$TRIM_DIR"/*_trimmed_R1.fastq.gz | LC_ALL=C sort)
+        TASK="${SLURM_ARRAY_TASK_ID:-0}"
+        if ! [[ "$TASK" =~ ^[0-9]+$ ]] || (( TASK < 1 || TASK > ${#READ_LENGTH_INPUTS[@]} )); then
+            log "ERROR: read_length requires SAMPLE/TARGET_SAMPLE or a valid array index"
+            exit 1
+        fi
+        SAMPLE=$(basename "${READ_LENGTH_INPUTS[$((TASK-1))]}" _trimmed_R1.fastq.gz)
+    fi
+    [[ "$SAMPLE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { log "ERROR: Invalid sample: $SAMPLE"; exit 1; }
+    R1="$TRIM_DIR/${SAMPLE}_trimmed_R1.fastq.gz"
+    R2="$TRIM_DIR/${SAMPLE}_trimmed_R2.fastq.gz"
+    OUT="$LEN_DIR/${SAMPLE}.read_length.tsv"
+    HIST="$LEN_DIR/${SAMPLE}.read_length_histogram.tsv"
+    [[ -s "$R1" && -s "$R2" ]] || { log "ERROR: Missing trimmed reads for $SAMPLE"; exit 1; }
+    if [[ -s "$OUT" ]] && ! is_forced; then
+        log "Read-length summary exists for $SAMPLE; skipping"
         continue
+    fi
+    # Histograms bound memory use rather than retaining every length in an array.
+    TEMP_LENGTH_DIR=$(mktemp -d "$LEN_DIR/.${SAMPLE}.lengths.XXXXXX")
+    if ! gzip -cd -- "$R1" "$R2" | awk -v sample="$SAMPLE" -v hist="$TEMP_LENGTH_DIR/hist.tsv" '
+        NR%4==2 { sequence_length=length($0); counts[sequence_length]++; n++; total+=sequence_length; if(sequence_length>max)max=sequence_length }
+        NR%4==0 { if(length($0)!=sequence_length)bad=1 }
+        END {
+            if(NR%4!=0 || n==0 || n%2!=0 || bad)exit 2
+            left=int((n+1)/2); right=int((n+2)/2); cumulative=0
+            print "length\tcount" > hist
+            for(i=0;i<=max;i++)if(counts[i]) {
+                print i "\t" counts[i] > hist
+                previous=cumulative; cumulative+=counts[i]
+                if(previous<left && cumulative>=left)lo=i
+                if(previous<right && cumulative>=right)hi=i
+            }
+            printf "%s\t%d\t%.8g\t%.8g\n",sample,n,total/n,(lo+hi)/2
+        }' > "$TEMP_LENGTH_DIR/summary.tsv"; then
+        log "ERROR: FASTQ read-length extraction failed for $SAMPLE; temporary output retained: $TEMP_LENGTH_DIR"
+        exit 1
+    fi
+    mv -- "$TEMP_LENGTH_DIR/hist.tsv" "$HIST"
+    mv -- "$TEMP_LENGTH_DIR/summary.tsv" "$OUT"
+    rmdir -- "$TEMP_LENGTH_DIR"
+    log "Read lengths completed for $SAMPLE: $OUT"
+    ;;
+
+# ============================================================
+### dRep PER SAMPLE ON DAS TOOL BINS
+# ============================================================
+drep_prok)
+    shopt -s nullglob
+    DAS_DIR="$OUTPUT_DIR/das_tool_prok"
+    SAMPLE="${TARGET_SAMPLE:-${SAMPLE:-}}"
+    if [[ -z "$SAMPLE" ]]; then
+        mapfile -t DREP_SAMPLES < <(find "$DAS_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | LC_ALL=C sort)
+        TASK="${SLURM_ARRAY_TASK_ID:-0}"
+        if ! [[ "$TASK" =~ ^[0-9]+$ ]] || (( TASK < 1 || TASK > ${#DREP_SAMPLES[@]} )); then
+            log "ERROR: drep_prok requires SAMPLE/TARGET_SAMPLE or a valid array index"
+            exit 1
+        fi
+        SAMPLE="${DREP_SAMPLES[$((TASK-1))]}"
+    fi
+    [[ "$SAMPLE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { log "ERROR: Invalid sample: $SAMPLE"; exit 1; }
+    INPUT_BINS="$DAS_DIR/$SAMPLE/${SAMPLE}_DASTool_bins"
+    OUT_DIR="$OUTPUT_DIR/drep_prok/$SAMPLE"
+    LOG_DIR="$OUTPUT_DIR/logs/drep_prok"
+    mkdir -p "$LOG_DIR" "$(dirname "$OUT_DIR")"
+    if [[ -f "$OUT_DIR/DREP_COMPLETE" ]] && ! is_forced; then
+        log "dRep already completed for $SAMPLE; skipping"
+        continue
+    fi
+    if [[ ! -d "$INPUT_BINS" ]]; then
+        log "No DAS Tool bin directory for $SAMPLE; skipping"
+        continue
+    fi
+    mapfile -t DREP_BINS < <(find "$INPUT_BINS" -maxdepth 1 -type f \( -name '*.fa' -o -name '*.fasta' -o -name '*.fna' \) -size +0c | LC_ALL=C sort)
+    if (( ${#DREP_BINS[@]} == 0 )); then
+        log "No DAS Tool bins for $SAMPLE; skipping"
+        continue
+    fi
+    # Preserve any existing partial run; publish a new result only after success.
+    DREP_STAGE=$(mktemp -d "$(dirname "$OUT_DIR")/.${SAMPLE}.drep.XXXXXX")
+    mkdir -p "$DREP_STAGE/genomes"
+    N_KEPT=0
+    for BIN in "${DREP_BINS[@]}"; do
+        SIZE=$(awk '!/^>/{gsub(/[[:space:]]/,"");n+=length($0)}END{print n+0}' "$BIN")
+        if (( SIZE >= ${DREP_MIN_LENGTH:-50000} )); then
+            cp -- "$BIN" "$DREP_STAGE/genomes/"
+            N_KEPT=$((N_KEPT+1))
+        fi
+    done
+    if (( N_KEPT == 0 )); then
+        log "No bins meet the dRep size threshold for $SAMPLE; staging directory retained: $DREP_STAGE"
+        continue
+    fi
+    command -v dRep >/dev/null || { log "ERROR: dRep not available; staging directory: $DREP_STAGE"; exit 1; }
+    dRep dereplicate "$DREP_STAGE/workdir" \
+        -g "$DREP_STAGE/genomes/"* \
+        -p "$THREADS" --S_algorithm fastANI \
+        --length "${DREP_MIN_LENGTH:-50000}" --completeness 50 --contamination 10 \
+        &>> "$LOG_DIR/${SAMPLE}.log"
+    [[ -d "$DREP_STAGE/workdir/dereplicated_genomes" ]] || { log "ERROR: dRep output missing: $DREP_STAGE"; exit 1; }
+    cp -a -- "$DREP_STAGE/workdir/dereplicated_genomes" "$DREP_STAGE/dereplicated_genomes"
+    touch "$DREP_STAGE/DREP_COMPLETE"
+    if [[ -e "$OUT_DIR" ]]; then
+        PREVIOUS="${OUT_DIR}.previous.$(date +%Y%m%dT%H%M%S).$$"
+        mv -- "$OUT_DIR" "$PREVIOUS"
+        log "Preserved previous dRep output: $PREVIOUS"
+    fi
+    mv -- "$DREP_STAGE" "$OUT_DIR"
+    log "dRep completed for $SAMPLE: $OUT_DIR"
+    ;;
+
+# ============================================================
+### MAG CATALOGUE: HQ+MQ PROKARYOTIC MAGS OF ALL SAMPLES, DEREPLICATED AT 95 % ANI
+# ============================================================
+# Needs checkm_classify_prok and gtdbtk. The number of clusters, not of bins, is the
+# catalogue's genome count. Output: $OUTPUT_DIR/catalogue/{mag_catalogue_full.tsv,drep95/}
+mag_catalogue)
+    CAT_DIR="$OUTPUT_DIR/catalogue"
+    DREP95="$CAT_DIR/drep95"
+    mkdir -p "$CAT_DIR" "$OUTPUT_DIR/logs/mag_catalogue"
+    run_py followup_tables.py mag-catalogue \
+        --checkm-summary "$OUTPUT_DIR/checkm_classified_prok/checkm_summary.tsv" \
+        --checkm-dir "$OUTPUT_DIR/checkm_classified_prok" \
+        --gtdbtk-dir "$OUTPUT_DIR/gtdbtk" \
+        --out-dir "$CAT_DIR"
+    N_GENOMES=$(wc -l < "$CAT_DIR/genome_paths_mqplus.txt")
+    (( N_GENOMES > 0 )) || { log "ERROR: no HQ/MQ genome to dereplicate"; exit 1; }
+    if [[ -s "$DREP95/data_tables/Cdb.csv" ]] && ! is_forced; then
+        log "Catalogue dereplication exists: $DREP95 (FORCE=1 to redo)"
+        continue
+    fi
+    if ! command -v dRep >/dev/null; then use_env "${DREP_ENV:-drep_env}"; fi
+    STAGE=$(mktemp -d "$CAT_DIR/.drep95.XXXXXX")
+    log "Dereplicating $N_GENOMES genomes at 95 % ANI"
+    dRep dereplicate "$STAGE/drep95" \
+        -g "$CAT_DIR/genome_paths_mqplus.txt" \
+        --genomeInfo "$CAT_DIR/drep_genome_info.csv" \
+        -p "$THREADS" -comp 50 -con 10 -pa 0.90 -sa 0.95 -nc 0.30 \
+        --S_algorithm "${DREP_S_ALGORITHM:-skani}" &>> "$OUTPUT_DIR/logs/mag_catalogue/drep95.log"
+    [[ -s "$STAGE/drep95/data_tables/Cdb.csv" ]] || { log "ERROR: dRep produced no cluster table; see logs/mag_catalogue/drep95.log"; exit 1; }
+    [[ -e "$DREP95" ]] && mv -- "$DREP95" "${DREP95}.previous.$(date +%Y%m%dT%H%M%S)"
+    mv -- "$STAGE/drep95" "$DREP95"; rmdir -- "$STAGE"
+    log "Species clusters (95 % ANI): $(find "$DREP95/dereplicated_genomes" -name '*.fa' | wc -l) from $N_GENOMES genomes"
+    ;;
+
+# ============================================================
+### DEPTH-MATCHED REASSEMBLY (per pair)
+# ============================================================
+# Both libraries of a pair are subsampled (seqkit, same seed) to the read-pair count of
+# the shallower one, then reassembled (MEGAHIT) and assessed (QUAST), so assembly
+# metrics are compared at equal sequencing depth. Read pairs come from the fastp JSON
+# of the trim step, or are counted when it is missing.
+# Array over pairs (or PAIR=C-02). Output: $OUTPUT_DIR/depth_matched/<pair>/<library>/
+depth_match)
+    pick_pair
+    DM_DIR="$OUTPUT_DIR/depth_matched/$PAIR"
+    SEED="${DM_SEED:-42}"
+    MIN_CONTIG="${DM_MIN_CONTIG:-1000}"
+    mkdir -p "$DM_DIR"
+    log "Depth matching $PAIR: standard=$STD_LIB reduced=$RED_LIB"
+    if ! command -v seqkit >/dev/null; then use_env "${SEQKIT_ENV:-seqkit_env}"; fi
+    count_pairs() {
+        local lib="$1" json="$OUTPUT_DIR/logs/fastp/$1.json" cache="$DM_DIR/.$1.read_pairs"
+        if [[ ! -s "$cache" ]]; then
+            if [[ -s "$json" ]]; then
+                run_py followup_tables.py fastp-pairs --json "$json" > "$cache.part"
+            else
+                seqkit stats -T -j "$THREADS" "$OUTPUT_DIR/trimmed/${lib}_trimmed_R1.fastq.gz" | awk 'NR==2{print $4}' > "$cache.part"
+            fi
+            mv -- "$cache.part" "$cache"
+        fi
+        cat "$cache"
     }
+    for LIB in "$STD_LIB" "$RED_LIB"; do
+        for R in R1 R2; do
+            [[ -s "$OUTPUT_DIR/trimmed/${LIB}_trimmed_${R}.fastq.gz" ]] || { log "ERROR: missing trimmed reads for $LIB ($R)"; exit 1; }
+        done
+    done
+    N_STD=$(count_pairs "$STD_LIB"); N_RED=$(count_pairs "$RED_LIB")
+    N_MIN=$(( N_STD < N_RED ? N_STD : N_RED ))
+    (( N_MIN > 0 )) || { log "ERROR: no read pairs for $PAIR"; exit 1; }
+    log "Read pairs: $STD_LIB=$N_STD $RED_LIB=$N_RED -> both subsampled to about $N_MIN"
+    printf 'library\tarm\tpairs_before\tpairs_after\n' > "$DM_DIR/counts.tsv.part"
+    for LIB in "$STD_LIB" "$RED_LIB"; do
+        if [[ "$LIB" == "$STD_LIB" ]]; then ARM=standard; TOT=$N_STD; else ARM=reduced; TOT=$N_RED; fi
+        D="$DM_DIR/$LIB"; mkdir -p "$D"
+        FRAC=$(awk -v n="$N_MIN" -v t="$TOT" 'BEGIN{ f=n/t; if (f>1) f=1; printf "%.8f", f }')
+        if [[ ! -s "$D/${LIB}_R1.sub.fastq.gz" || ! -s "$D/${LIB}_R2.sub.fastq.gz" ]] || is_forced; then
+            log "$LIB: proportion $FRAC (seed $SEED)"
+            for R in R1 R2; do
+                seqkit sample -s "$SEED" -p "$FRAC" -j "$THREADS" \
+                    "$OUTPUT_DIR/trimmed/${LIB}_trimmed_${R}.fastq.gz" -o "$D/${LIB}_${R}.sub.part.fastq.gz"
+            done
+            C1=$(seqkit stats -T "$D/${LIB}_R1.sub.part.fastq.gz" | awk 'NR==2{print $4}')
+            C2=$(seqkit stats -T "$D/${LIB}_R2.sub.part.fastq.gz" | awk 'NR==2{print $4}')
+            [[ "$C1" == "$C2" ]] || { log "ERROR: R1/R2 out of sync for $LIB ($C1 vs $C2)"; exit 1; }
+            mv -- "$D/${LIB}_R1.sub.part.fastq.gz" "$D/${LIB}_R1.sub.fastq.gz"
+            mv -- "$D/${LIB}_R2.sub.part.fastq.gz" "$D/${LIB}_R2.sub.fastq.gz"
+            printf '%s\n' "$C1" > "$D/.sub_pairs"
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$LIB" "$ARM" "$TOT" "$(cat "$D/.sub_pairs" 2>/dev/null || echo NA)" >> "$DM_DIR/counts.tsv.part"
+    done
+    mv -- "$DM_DIR/counts.tsv.part" "$DM_DIR/counts.tsv"
+    leave_env
+    for LIB in "$STD_LIB" "$RED_LIB"; do
+        D="$DM_DIR/$LIB"
+        if [[ ! -s "$D/megahit/final.contigs.fa" ]] || is_forced; then
+            rm -rf -- "$D/megahit"
+            command -v megahit >/dev/null || load_module "${MEGAHIT_MODULE:-MEGAHIT/1.2.9-GCCcore-13.2.0}"
+            megahit -1 "$D/${LIB}_R1.sub.fastq.gz" -2 "$D/${LIB}_R2.sub.fastq.gz" \
+                --min-contig-len "$MIN_CONTIG" -t "$THREADS" -o "$D/megahit" &>> "$D/megahit.log"
+        else
+            log "$LIB: assembly exists; skipping"
+        fi
+        if [[ ! -s "$D/quast/report.txt" ]] || is_forced; then
+            command -v quast.py >/dev/null || load_module "${QUAST_MODULE:-QUAST/5.2.0-gfbf-2023a}"
+            quast.py "$D/megahit/final.contigs.fa" --min-contig "$MIN_CONTIG" \
+                -t "$THREADS" -o "$D/quast" &>> "$D/quast.log"
+        else
+            log "$LIB: QUAST exists; skipping"
+        fi
+    done
+    log "Depth matching done for $PAIR"
+    ;;
 
-    log "Processing $SAMPLE"
+depth_match_summary)
+    run_py followup_tables.py depth-match-summary \
+        --dir "$OUTPUT_DIR/depth_matched" \
+        --out "$OUTPUT_DIR/depth_matched/depth_matched_summary.tsv"
+    ;;
 
-    awk -F'\t' -v sample="$SAMPLE" -v level="$LEVEL" '
+# ============================================================
+### SINGLEM: MARKER-GENE PROFILE AND MICROBIAL FRACTION OF THE READS (per library)
+# ============================================================
+singlem)
+    pick_sample
+    SM_DIR="$OUTPUT_DIR/singlem"; mkdir -p "$SM_DIR"
+    R1="$OUTPUT_DIR/trimmed/${SAMPLE}_trimmed_R1.fastq.gz"
+    R2="$OUTPUT_DIR/trimmed/${SAMPLE}_trimmed_R2.fastq.gz"
+    [[ -s "$R1" && -s "$R2" ]] || { log "ERROR: trimmed reads missing for $SAMPLE"; exit 1; }
+    PROFILE="$SM_DIR/${SAMPLE}.profile.tsv"
+    OTU="$SM_DIR/${SAMPLE}.otu_table.tsv"
+    FRAC="$SM_DIR/${SAMPLE}.microbial_fraction.tsv"
+    if [[ -s "$PROFILE" && -s "$FRAC" ]] && ! is_forced; then
+        log "SingleM done for $SAMPLE; skipping"; continue
+    fi
+    if ! command -v singlem >/dev/null; then use_env "${SINGLEM_ENV:-singlem_env}"; fi
+    MP="${SINGLEM_METAPACKAGE:-$(ls -d "$STAGING_ROOT"/taxdb/singlem_metapackage/*.smpkg* 2>/dev/null | head -1 || true)}"
+    MPARG=(); [[ -n "$MP" && -d "$MP" ]] && MPARG=(--metapackage "$MP")
+    log "SingleM $(singlem --version 2>&1 | tail -1) on $SAMPLE ${MP:+(metapackage $MP)}"
+    singlem pipe -1 "$R1" -2 "$R2" --threads "$THREADS" \
+        --otu-table "$OTU" --taxonomic-profile "$PROFILE" "${MPARG[@]}"
+    singlem microbial_fraction -1 "$R1" -2 "$R2" -p "$PROFILE" "${MPARG[@]}" > "$FRAC.part"
+    mv -- "$FRAC.part" "$FRAC"
+    log "SingleM done for $SAMPLE"
+    ;;
 
-    BEGIN {
-        OFS="\t"
-    }
+# ============================================================
+### READ CLASSIFICATION (Kaiju vs nr, sourmash vs GTDB + own MAGs)
+# ============================================================
+# Works on the depth-matched reads (run depth_match first). Per pair, R1 only (overlapping
+# mates, more common in the standard arm, would count k-mers twice), reads >= RC_READ_LEN bp
+# cut to RC_READ_LEN bp, and exactly the same number of reads in both arms.
+# Output: $OUTPUT_DIR/readclass/{counts,reads,sigs,kaiju,refs,gather,compare}/
+readclass_prep)
+    pick_pair
+    RC="$OUTPUT_DIR/readclass"; LEN="${RC_READ_LEN:-100}"
+    SEQKIT="${SEQKIT_BIN:-$ENV_ROOT/seqkit_env/bin/seqkit}"; [[ -x "$SEQKIT" ]] || SEQKIT=seqkit
+    SOURMASH="${SOURMASH_BIN:-$ENV_ROOT/sourmash_env/bin/sourmash}"; [[ -x "$SOURMASH" ]] || SOURMASH=sourmash
+    mkdir -p "$RC/reads" "$RC/sigs" "$RC/counts"
+    if [[ -s "$RC/sigs/$STD_LIB.sig.zip" && -s "$RC/sigs/$RED_LIB.sig.zip" ]] && ! is_forced; then
+        log "Read classification input exists for $PAIR; skipping"; continue
+    fi
+    TMP=$(mktemp -d "$RC/.prep_${PAIR}.XXXXXX")
+    log "$PAIR: standard=$STD_LIB reduced=$RED_LIB, reads cut to $LEN bp"
+    for LIB in "$STD_LIB" "$RED_LIB"; do
+        IN="$OUTPUT_DIR/depth_matched/$PAIR/$LIB/${LIB}_R1.sub.fastq.gz"
+        [[ -s "$IN" ]] || { log "ERROR: missing $IN (run depth_match first)"; exit 1; }
+        gzip -cd -- "$IN" \
+          | awk -v L="$LEN" -v c="$TMP/$LIB.n" 'NR%4==1{h=substr($1,2)} NR%4==2{t++; if(length($0)>=L){k++; print ">" h "\n" substr($0,1,L)}} END{print t+0, k+0 > c}' \
+          | "$SEQKIT" seq -w 0 -j 4 -o "$TMP/$LIB.fa.gz"
+    done
+    read -r TOT_STD KEPT_STD < "$TMP/$STD_LIB.n"
+    read -r TOT_RED KEPT_RED < "$TMP/$RED_LIB.n"
+    N=$(( KEPT_STD < KEPT_RED ? KEPT_STD : KEPT_RED ))
+    (( N > 0 )) || { log "ERROR: no reads of >= $LEN bp left for $PAIR"; exit 1; }
+    for LIB in "$STD_LIB" "$RED_LIB"; do
+        if [[ "$LIB" == "$STD_LIB" ]]; then ARM=standard; TOT=$TOT_STD; KEPT=$KEPT_STD; else ARM=reduced; TOT=$TOT_RED; KEPT=$KEPT_RED; fi
+        # exactly N reads, evenly spread over the file (same result on every run)
+        gzip -cd -- "$TMP/$LIB.fa.gz" \
+          | awk -v N="$N" -v T="$KEPT" 'NR%2==1{a+=N; k=0; if(a>=T){a-=T; k=1}} k' \
+          | "$SEQKIT" seq -w 0 -j 4 -o "$TMP/$LIB.final.fa.gz"
+        GOT=$(gzip -cd -- "$TMP/$LIB.final.fa.gz" | grep -c '^>' || true)
+        [[ "$GOT" -eq "$N" ]] || { log "ERROR: $LIB has $GOT reads, expected $N"; exit 1; }
+        mv -- "$TMP/$LIB.final.fa.gz" "$RC/reads/$LIB.R1.${LEN}bp.fa.gz"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$PAIR" "$LIB" "$ARM" "$TOT" "$KEPT" "$N" > "$RC/counts/$LIB.tsv"
+        "$SOURMASH" sketch dna -p k=21,k=31,k=51,scaled=1000,abund --name "$LIB" \
+            -o "$TMP/$LIB.sig.zip" "$RC/reads/$LIB.R1.${LEN}bp.fa.gz" 2> "$TMP/$LIB.sketch.log" \
+            || { tail -c 2000 "$TMP/$LIB.sketch.log" >&2; exit 1; }
+        mv -- "$TMP/$LIB.sig.zip" "$RC/sigs/$LIB.sig.zip"
+        log "$LIB ($ARM): $TOT reads, $KEPT >= $LEN bp, $N used"
+    done
+    rm -rf -- "$TMP"
+    ;;
 
-    # ========================================================
-    # LOAD COVERAGE (coverage_weighted)
-    # ========================================================
-    FNR==NR {
-        cov[$1] = $5
-        next
-    }
+# Kaiju index from the WHOLE nr (bacteria, archaea, viruses, all eukaryotes). Run three
+# times: KAIJU_DB_MODE=convert, then bwt, then fmi, so a timeout does not lose a finished step.
+# Taxon of each nr record: the CAT_pack LCA table of the same nr file (fastaid2LCAtaxid).
+kaiju_db)
+    MODE="${KAIJU_DB_MODE:?set KAIJU_DB_MODE=convert, bwt or fmi}"
+    NR_DIR="${NR_DIR:-$SHARED_DB_ROOT/NCBI_nr}"
+    NR_FASTA="${NR_FASTA:-$NR_DIR/2025-08-21.nr.gz}"
+    NR_ACC2TAXID="${NR_ACC2TAXID:-$NR_DIR/db/2025-08-21_CAT_pack.fastaid2LCAtaxid}"
+    KAIJU_DB="${KAIJU_DB:-$STAGING_ROOT/databases/kaiju_nr_20250821}"
+    KBIN="${KAIJU_BIN_DIR:-$ENV_ROOT/kaiju_env/bin}"
+    DB="$KAIJU_DB/kaiju_nr"
+    mkdir -p "$KAIJU_DB"
+    if [[ -s "$DB.fmi" ]]; then log "Kaiju index exists: $DB.fmi"; continue; fi
+    case "$MODE" in
+    convert)
+        if [[ -s "$DB.faa" ]]; then log "$DB.faa exists; skipping"; continue; fi
+        for F in nodes names merged; do cp -- "$NR_DIR/$F.dmp" "$KAIJU_DB/"; done
+        printf '2\tBacteria\n2157\tArchaea\n10239\tViruses\n2759\tEukaryota\n' > "$KAIJU_DB/taxa_kept.tsv"
+        # kaiju-convertNR wants the four NCBI columns: accession, accession.version, taxid, gi
+        awk 'BEGIN{FS=OFS="\t"; print "accession","accession.version","taxid","gi"} {print $1,$1,$2,0}' \
+            "$NR_ACC2TAXID" > "$KAIJU_DB/acc2taxid.tmp.tsv"
+        gzip -cd -- "$NR_FASTA" | "$KBIN/kaiju-convertNR" -t "$KAIJU_DB/nodes.dmp" -m "$KAIJU_DB/merged.dmp" \
+            -g "$KAIJU_DB/acc2taxid.tmp.tsv" -e "$KBIN/kaiju-excluded-accessions.txt" -a \
+            -l "$KAIJU_DB/taxa_kept.tsv" -o "$DB.faa.part"
+        [[ -s "$DB.faa.part" ]] || { log "ERROR: empty protein file"; exit 1; }
+        mv -- "$DB.faa.part" "$DB.faa"; rm -f -- "$KAIJU_DB/acc2taxid.tmp.tsv"
+        log "Proteins kept: $(grep -c '^>' "$DB.faa")" ;;
+    bwt)
+        if [[ -e "$KAIJU_DB/BWT_DONE" ]]; then log "BWT exists; skipping"; continue; fi
+        "$KBIN/kaiju-mkbwt" -e 5 -n "$THREADS" -a ACDEFGHIKLMNPQRSTVWY -o "$DB" "$DB.faa"
+        [[ -s "$DB.bwt" && -s "$DB.sa" ]] || { log "ERROR: BWT files missing"; exit 1; }
+        touch "$KAIJU_DB/BWT_DONE" ;;
+    fmi)
+        [[ -e "$KAIJU_DB/BWT_DONE" ]] || { log "ERROR: run KAIJU_DB_MODE=bwt first"; exit 1; }
+        "$KBIN/kaiju-mkfmi" "$DB"
+        [[ -s "$DB.fmi" ]] || { log "ERROR: no index written"; exit 1; }
+        rm -f -- "$DB.faa" "$DB.bwt" "$DB.sa" ;;
+    *) log "ERROR: unknown KAIJU_DB_MODE $MODE"; exit 1 ;;
+    esac
+    log "kaiju_db $MODE done"
+    ;;
 
-    NR==1 { next }
+# All libraries in one job (loading the index is the slow part); finished libraries are
+# skipped on a rerun. Kaiju defaults, written out: greedy, 3 mismatches, score >= 65, E <= 0.01, SEG.
+kaiju)
+    RC="$OUTPUT_DIR/readclass"; LEN="${RC_READ_LEN:-100}"; K="$RC/kaiju"
+    KAIJU_DB="${KAIJU_DB:-$STAGING_ROOT/databases/kaiju_nr_20250821}"
+    KBIN="${KAIJU_BIN_DIR:-$ENV_ROOT/kaiju_env/bin}"
+    mkdir -p "$K"
+    shopt -s nullglob
+    INS=(); OUTS=(); TODO=()
+    for C in "$RC"/counts/*.tsv; do
+        LIB=$(basename "$C" .tsv); F="$RC/reads/$LIB.R1.${LEN}bp.fa.gz"
+        [[ -s "$F" ]] || { log "ERROR: missing $F"; exit 1; }
+        [[ -s "$K/$LIB.taxid_counts.tsv" ]] && continue
+        INS+=("$F"); OUTS+=("$K/$LIB.kaiju.out"); TODO+=("$LIB")
+    done
+    if (( ${#TODO[@]} )); then
+        log "Kaiju on ${#TODO[@]} libraries with $THREADS threads"
+        "$KBIN/kaiju-multi" -z "$THREADS" -t "$KAIJU_DB/nodes.dmp" -f "$KAIJU_DB/kaiju_nr.fmi" \
+            -a greedy -e 3 -s 65 -E 0.01 -x \
+            -i "$(IFS=,; echo "${INS[*]}")" -o "$(IFS=,; echo "${OUTS[*]}")"
+        for LIB in "${TODO[@]}"; do
+            WANT=$(cut -f6 "$RC/counts/$LIB.tsv")
+            awk -F'\t' '{n[$1=="C" ? $3 : 0]++} END{for(t in n) print t "\t" n[t]}' "$K/$LIB.kaiju.out" > "$K/$LIB.tmp"
+            GOT=$(awk '{s+=$2} END{printf "%d", s}' "$K/$LIB.tmp")
+            [[ "$GOT" -eq "$WANT" ]] || { log "ERROR: $LIB has $GOT reads in the Kaiju output, expected $WANT"; exit 1; }
+            mv -- "$K/$LIB.tmp" "$K/$LIB.taxid_counts.tsv"
+            gzip -f -- "$K/$LIB.kaiju.out"
+        done
+    fi
+    BLANK_PAIRS="$BLANK_PAIRS" run_py readclass_summarise.py kaiju "$RC" "$KAIJU_DB"
+    ;;
 
-    {
-        contig=$1
+# Sourmash references (k=31, scaled=1000): the GTDB species genomes that ship with GTDB-Tk
+# and the dereplicated MAG catalogue (mag_catalogue). Nothing is downloaded.
+sourmash_refs)
+    RC="$OUTPUT_DIR/readclass"; REF="$RC/refs"
+    SOURMASH="${SOURMASH_BIN:-$ENV_ROOT/sourmash_env/bin/sourmash}"; [[ -x "$SOURMASH" ]] || SOURMASH=sourmash
+    GTDB_REF="${GTDB_REF:-$SHARED_DB_ROOT/gtdbtk_r226}"
+    MAG_DIR="${MAG_DIR:-$OUTPUT_DIR/catalogue/drep95/dereplicated_genomes}"
+    P=dna,k=31,scaled=1000,noabund
+    mkdir -p "$REF/chunks"
+    shopt -s nullglob
+    if [[ ! -s "$REF/mags.zip" ]]; then
+        MAGS=("$MAG_DIR"/*.fa)
+        (( ${#MAGS[@]} )) || { log "ERROR: no MAGs in $MAG_DIR (run mag_catalogue first)"; exit 1; }
+        { echo "name,genome_filename,protein_filename"
+          for F in "${MAGS[@]}"; do echo "MAG_$(basename "$F" .fa),$F,"; done; } > "$REF/mags.csv"
+        "$SOURMASH" sketch fromfile "$REF/mags.csv" -p "$P" -o "$REF/mags.part.zip" 2> "$REF/mags.log"
+        mv -- "$REF/mags.part.zip" "$REF/mags.zip"
+    fi
+    log "Own MAGs: $(( $(wc -l < "$REF/mags.csv") - 1 ))"
+    if [[ ! -e "$REF/GTDB_DONE" ]]; then
+        [[ -s "$GTDB_REF/skani/genome_paths.tsv" ]] || { log "ERROR: $GTDB_REF/skani/genome_paths.tsv missing"; exit 1; }
+        awk -v g="$GTDB_REF/skani" -v o="$REF/chunks" '
+            {n=$1; sub(/_genomic\.fna\.gz$/,"",n); f=sprintf("%s/c%03d.csv", o, (NR-1)%256)
+             if(!(f in s)){s[f]=1; print "name,genome_filename,protein_filename" > f}
+             print n "," g "/" $2 $1 "," > f}' "$GTDB_REF/skani/genome_paths.tsv"
+        export SOURMASH P
+        printf '%s\n' "$REF"/chunks/c*.csv | xargs -P "$THREADS" -I{} bash -c '
+            c="$1"; [[ -s "${c%.csv}.zip" ]] && exit 0
+            "$SOURMASH" sketch fromfile "$c" -p "$P" -o "${c%.csv}.part.zip" 2> "${c%.csv}.log" \
+              && mv -- "${c%.csv}.part.zip" "${c%.csv}.zip"' _ {}
+        NC=$(ls "$REF"/chunks/c*.csv | wc -l); NZ=$(ls "$REF"/chunks/c???.zip | wc -l)
+        [[ "$NC" -eq "$NZ" ]] || { log "ERROR: $NZ of $NC chunks sketched"; exit 1; }
+        touch "$REF/GTDB_DONE"
+    fi
+    log "GTDB genomes listed: $(cat "$REF"/chunks/c*.csv | grep -vc '^name,')"
+    ;;
 
-        sk=$2; k=$3; p=$4; c=$5; o=$6; f=$7; g=$8; s=$9
+# One library per array task: how much of the reads is explained by GTDB and by own MAGs.
+sourmash_gather)
+    pick_sample
+    RC="$OUTPUT_DIR/readclass"; G="$RC/gather"; mkdir -p "$G"
+    SOURMASH="${SOURMASH_BIN:-$ENV_ROOT/sourmash_env/bin/sourmash}"; [[ -x "$SOURMASH" ]] || SOURMASH=sourmash
+    LIB="$SAMPLE"
+    if [[ -s "$G/$LIB.gather.csv" || -e "$G/$LIB.NO_MATCH" ]] && ! is_forced; then
+        log "$LIB already gathered"; continue
+    fi
+    [[ -s "$RC/sigs/$LIB.sig.zip" ]] || { log "ERROR: no signature for $LIB (run readclass_prep)"; exit 1; }
+    RC_STATUS=0
+    "$SOURMASH" gather -k 31 --threshold-bp "${RC_THRESHOLD_BP:-50000}" -o "$G/$LIB.part.csv" \
+        "$RC/sigs/$LIB.sig.zip" "$RC/refs/mags.zip" "$RC"/refs/chunks/c???.zip > "$G/$LIB.log" 2>&1 || RC_STATUS=$?
+    if [[ -s "$G/$LIB.part.csv" ]]; then
+        (( RC_STATUS == 0 )) || { tail -c 2000 "$G/$LIB.log" >&2; exit "$RC_STATUS"; }
+        mv -- "$G/$LIB.part.csv" "$G/$LIB.gather.csv"
+    elif grep -qiE 'found 0 matches|no matches|found 0 signatures|did not find' "$G/$LIB.log"; then
+        touch "$G/$LIB.NO_MATCH"; log "$LIB: no genome above the threshold"
+    else
+        tail -c 2000 "$G/$LIB.log" >&2; exit 1
+    fi
+    ;;
 
-        # ====================================================
-        # SELECT TAXONOMIC LEVEL
-        # ====================================================
-        if (level=="superkingdom") tax=sk
-        else if (level=="kingdom") tax=k
-        else if (level=="phylum") tax=p
-        else if (level=="class") tax=c
-        else if (level=="order") tax=o
-        else if (level=="family") tax=f
-        else if (level=="genus") tax=g
-        else if (level=="species") tax=s
-        else tax="NA"
+sourmash_gather_summary)
+    GTDB_REF="${GTDB_REF:-$SHARED_DB_ROOT/gtdbtk_r226}"
+    BLANK_PAIRS="$BLANK_PAIRS" run_py readclass_summarise.py gather "$OUTPUT_DIR/readclass" "$GTDB_REF/taxonomy/gtdb_taxonomy.tsv"
+    ;;
 
-        # ====================================================
-        # STRICT FILTERING
-        # ====================================================
-        if (tax=="" || tax=="NA") next
+# Reference-free similarity of all libraries at k = 21, 31, 51:
+# abund = angular similarity with k-mer abundances; flat = Jaccard, presence/absence only.
+sourmash_compare)
+    RC="$OUTPUT_DIR/readclass"; C="$RC/compare"; mkdir -p "$C"
+    SOURMASH="${SOURMASH_BIN:-$ENV_ROOT/sourmash_env/bin/sourmash}"; [[ -x "$SOURMASH" ]] || SOURMASH=sourmash
+    shopt -s nullglob
+    SIGS=("$RC"/sigs/*.sig.zip)
+    (( ${#SIGS[@]} > 1 )) || { log "ERROR: fewer than two signatures in $RC/sigs"; exit 1; }
+    for KS in 21 31 51; do
+        "$SOURMASH" compare -k "$KS" -p "$THREADS" --csv "$C/abund_k$KS.csv" "${SIGS[@]}"
+        "$SOURMASH" compare -k "$KS" -p "$THREADS" --ignore-abundance --csv "$C/flat_k$KS.csv" "${SIGS[@]}"
+    done
+    BLANK_PAIRS="$BLANK_PAIRS" run_py readclass_summarise.py compare "$RC" -
+    ;;
 
-        # remove literal artifacts (INCLUDING superkingdom)
-        if (tax ~ /^(superkingdom|kingdom|phylum|class|order|family|genus|species)$/) next
+# ============================================================
+### EUKARYOTIC CONTIGS: EUKULELE VS EUKPROT (per library)
+# ============================================================
+# eukprot_build (once): EUKPROT_RAW must hold EukProt_proteins.v03.2021_11_22.tgz and
+# EukProt_included_data_sets.v03.2021_11_22.txt (downloaded beforehand).
+eukprot_build)
+    EUKPROT_RAW="${EUKPROT_RAW:-$STAGING_ROOT/taxdb/eukprot_raw}"
+    EUKPROT_REF="${EUKPROT_REF:-$STAGING_ROOT/taxdb/eukprot}"
+    TAXTXT="$EUKPROT_RAW/EukProt_included_data_sets.v03.2021_11_22.txt"
+    [[ -s "$EUKPROT_RAW/EukProt_proteins.v03.2021_11_22.tgz" ]] || { log "ERROR: EukProt proteins tarball missing in $EUKPROT_RAW"; exit 1; }
+    head -c 20 "$TAXTXT" | grep -q EukProt_ID || { log "ERROR: $TAXTXT is not the expected EukProt table"; exit 1; }
+    if [[ -s "$EUKPROT_REF/tax-table.txt" && -s "$EUKPROT_REF/prot-map.json" ]] && ! is_forced; then
+        log "EukProt reference exists: $EUKPROT_REF"; continue
+    fi
+    [[ -d "$EUKPROT_RAW/proteins" ]] || tar -xzf "$EUKPROT_RAW/EukProt_proteins.v03.2021_11_22.tgz" -C "$EUKPROT_RAW"
+    (( $(ls "$EUKPROT_RAW/proteins" | wc -l) > 100 )) || { log "ERROR: too few EukProt FASTA files"; exit 1; }
+    mkdir -p "$EUKPROT_REF"
+    cat "$EUKPROT_RAW/proteins"/*.fasta > "$EUKPROT_REF/reference.pep.fa"
+    if ! command -v create_protein_table.py >/dev/null; then use_env "${EUKULELE_ENV:-eukulele_env}"; fi
+    ( cd "$EUKPROT_REF" && create_protein_table.py \
+        --infile_peptide "$EUKPROT_RAW"/proteins/*.fasta \
+        --infile_taxonomy "$TAXTXT" \
+        --output "$EUKPROT_REF/tax-table.txt" \
+        --outfile_json "$EUKPROT_REF/prot-map.json" \
+        --delim ';' --column EukProt_ID --taxonomy_col_id Taxonomy_UniEuk --euk-prot )
+    log "EukProt reference built: $EUKPROT_REF"
+    ;;
 
-        # ====================================================
-        # VALIDATE KINGDOM LEVEL (very important)
-        # ====================================================
-        if (level=="kingdom") {
-            if (!(tax=="Bacteria" || tax=="Archaea" || tax=="Eukaryota" || tax=="Viruses")) next
-        }
+eukulele)
+    pick_sample
+    EUKPROT_REF="${EUKPROT_REF:-$STAGING_ROOT/taxdb/eukprot}"
+    CONTIGS="$OUTPUT_DIR/tiara_clean/$SAMPLE/euk_clean.fa"
+    SOUT="$OUTPUT_DIR/eukulele/$SAMPLE"
+    [[ -s "$CONTIGS" ]] || { log "No eukaryotic contigs for $SAMPLE; skipping"; continue; }
+    for F in tax-table.txt reference.pep.fa prot-map.json; do
+        [[ -s "$EUKPROT_REF/$F" ]] || { log "ERROR: EukProt reference incomplete ($F); run eukprot_build"; exit 1; }
+    done
+    if [[ -d "$SOUT/taxonomy_estimation" ]] && ! is_forced; then log "EUKulele done for $SAMPLE; skipping"; continue; fi
+    mkdir -p "$SOUT/contigs"
+    ln -sf "$CONTIGS" "$SOUT/contigs/${SAMPLE}.fa"
+    if ! command -v EUKulele >/dev/null; then use_env "${EUKULELE_ENV:-eukulele_env}"; fi
+    EUKulele -s "$SOUT/contigs" -o "$SOUT" -m mets --database eukprot \
+        --reference_dir "$EUKPROT_REF" --CPUs "$THREADS" --nucleotide_extension .fa
+    log "EUKulele done for $SAMPLE"
+    ;;
 
-        # ====================================================
-        # COVERAGE
-        # ====================================================
-        val = cov[contig]
+# ============================================================
+### MITOCHONDRIAL MARKERS: TIARA MITO CONTIGS VS MIDORI2 CO1/srRNA/lrRNA (per library)
+# ============================================================
+# midori_db (once): MIDORI2_ZIP = the MIDORI2 GB274 BLAST zip, downloaded beforehand.
+midori_db)
+    MITO_DB_DIR="${MITO_DB_DIR:-$STAGING_ROOT/taxdb/mito}"
+    MIDORI2_ZIP="${MIDORI2_ZIP:-$MITO_DB_DIR/MIDORI2_GB274_BLAST.zip}"
+    FA="$MITO_DB_DIR/midori2_markers.fasta"; DB="$MITO_DB_DIR/midori2_markers"
+    [[ -s "$MIDORI2_ZIP" ]] || { log "ERROR: $MIDORI2_ZIP missing"; exit 1; }
+    if [[ -s "$DB.nin" || -s "$DB.nal" ]] && ! is_forced; then log "MIDORI2 database exists: $DB"; continue; fi
+    WORK=$(mktemp -d "$MITO_DB_DIR/.extract.XXXXXX")
+    : > "$FA.part"
+    for MK in CO1 srRNA lrRNA; do
+        unzip -o -j "$MIDORI2_ZIP" "BLAST/uniq/fasta/MIDORI2_UNIQ_NUC_GB274_${MK}_BLAST.fasta.zip" -d "$WORK"
+        mkdir -p "$WORK/$MK"
+        unzip -o -j "$WORK/MIDORI2_UNIQ_NUC_GB274_${MK}_BLAST.fasta.zip" -d "$WORK/$MK"
+        find "$WORK/$MK" -type f \( -name '*.fasta' -o -name '*.fas' -o -name '*.fa' \) -exec cat {} + >> "$FA.part"
+    done
+    mv -- "$FA.part" "$FA"; rm -rf -- "$WORK"
+    if ! command -v makeblastdb >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    makeblastdb -in "$FA" -dbtype nucl -out "$DB"
+    ;;
 
-        if (val=="" || val==0) next
+mito_markers)
+    pick_sample
+    MITO_DB_DIR="${MITO_DB_DIR:-$STAGING_ROOT/taxdb/mito}"
+    DB="$MITO_DB_DIR/midori2_markers"
+    QUERY="$OUTPUT_DIR/tiara/$SAMPLE/mito.fa"
+    MM="$OUTPUT_DIR/mito_markers"; mkdir -p "$MM"
+    HITS="$MM/${SAMPLE}.midori2_hits.tsv"; BEST="$MM/${SAMPLE}.midori2_best.tsv"
+    [[ -s "$QUERY" ]] || { log "No mitochondrial contigs for $SAMPLE; skipping"; continue; }
+    if [[ -s "$BEST" ]] && ! is_forced; then log "Mito markers done for $SAMPLE; skipping"; continue; fi
+    [[ -s "$DB.nin" || -s "$DB.nal" ]] || { log "ERROR: no MIDORI2 BLAST database at $DB (run midori_db)"; exit 1; }
+    if ! command -v blastn >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    blastn -query "$QUERY" -db "$DB" -outfmt '6 qseqid sseqid pident length qlen evalue bitscore stitle' \
+        -perc_identity "${MITO_MIN_ID:-95}" -evalue 1e-20 -max_target_seqs 25 \
+        -num_threads "$THREADS" -out "$HITS.part"
+    mv -- "$HITS.part" "$HITS"
+    run_py followup_tables.py mito-best-hits --hits "$HITS" --sample "$SAMPLE" \
+        --min-length "${MITO_MIN_LEN:-200}" --out "$BEST"
+    ;;
 
-        sum[tax] += val
-    }
+# ============================================================
+### FORMAL VS EXPLORATORY EUKARYOTIC TAXONOMY (from cat_contigs_summary_structured)
+# ============================================================
+# Formal claims at phylum/class only; order to species is written to a separate,
+# labelled table (reference-database gaps make those calls unreliable).
+euk_rank_restriction)
+    CAT_DB_VERSION="${CAT_DB_VERSION:-CAT nr, $(basename "$CAT_DB_ROOT")}" \
+        run_py euk_rank_restriction.py "$OUTPUT_DIR/cat_contigs_summary" "$METADATA" \
+        "$OUTPUT_DIR/cat_contigs_summary/rank_restricted"
+    ;;
 
-    END {
-        for (t in sum) {
-            print sample, t, sum[t]
-        }
-    }
+# ============================================================
+### CHORDATA / VERTEBRATE CHECKS ON EUKARYOTIC CONTIGS
+# ============================================================
+# 1. orf_identity: identity of each ORF's best DIAMOND hit (from cat_contigs) per taxon group.
+# 2. chordata_query: Chordata contigs (all) plus control groups -> query FASTA; Chordata
+#    contigs soft-masked with dustmasker + RepeatMasker (-species vertebrata).
+# 3. vert_panel_build: vertebrate genome panel (config/vertebrate_panel_species.tsv; internet).
+# 4. vert_panel_gate: blastn vs the panel; gate (vert_gate.py) and best-locus identity.
+# 5. vert_colinearity: are the panel hits one colinear locus? (v4b_colinearity_r2.py)
+# 6. chordata_blastn / chordata_blastx / chordata_seqidist: the masked Chordata contigs vs
+#    NCBI nt (megablast, dc-megablast), vs nr (DIAMOND), and SeqIDist identity profiles.
+# Output: $OUTPUT_DIR/catalogue/seqidist/ (1) and $OUTPUT_DIR/vertebrate/ (2-6).
+orf_identity)
+    run_py orf_identity.py --cat-dir "$OUTPUT_DIR/cat_contigs" --out-dir "$OUTPUT_DIR/catalogue/seqidist"
+    ;;
 
-    ' "$COV_FILE" "$FILE" >> "$OUT"
+chordata_query)
+    VQ="$OUTPUT_DIR/vertebrate/query"; mkdir -p "$VQ"
+    run_py followup_tables.py select-query \
+        --identity "$OUTPUT_DIR/catalogue/seqidist/contig_identity_summary.tsv" \
+        --groups "${QUERY_GROUPS:-Chordata,Streptophyta:400,Eukaryota_other:400,Fungi:400}" \
+        --contig-dir "$OUTPUT_DIR/tiara_clean" --contig-file euk_clean.fa \
+        --out-fasta "$VQ/query_contigs.fa" --out-meta "$VQ/query_contigs.meta.tsv"
+    awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) if($i=="group") g=i; next} $g=="Chordata"{print $1}' \
+        "$VQ/query_contigs.meta.tsv" > "$VQ/chordata.ids"
+    awk 'NR==FNR{k[$1]=1; next} /^>/{p=(substr($1,2) in k)} p' "$VQ/chordata.ids" "$VQ/query_contigs.fa" > "$VQ/chordata.fa"
+    log "Chordata query contigs: $(grep -c '^>' "$VQ/chordata.fa" || true)"
+    [[ -s "$VQ/chordata.fa" ]] || { log "ERROR: no Chordata contig selected"; exit 1; }
+    MASKLOG="$VQ/masking.log"; : > "$MASKLOG"
+    if ! command -v dustmasker >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    dustmasker -in "$VQ/chordata.fa" -outfmt fasta -out "$VQ/chordata.dust.fa"
+    leave_env
+    RMFA=""
+    RM_ENV="${REPEATMASKER_ENV:-repeatmasker_env}"; [[ "$RM_ENV" == /* ]] || RM_ENV="$ENV_ROOT/$RM_ENV"
+    if command -v RepeatMasker >/dev/null || { [[ -d "$RM_ENV" ]] && use_env "$RM_ENV" && command -v RepeatMasker >/dev/null; }; then
+        rm -rf -- "$VQ/rm"; mkdir -p "$VQ/rm"
+        if RepeatMasker -pa $(( THREADS > 4 ? THREADS / 4 : 1 )) -species vertebrata -xsmall -nolow \
+                -dir "$VQ/rm" "$VQ/chordata.fa" < /dev/null > "$VQ/rm/rm.log" 2>&1; then
+            echo "RepeatMasker: yes (-species vertebrata -xsmall -nolow)" >> "$MASKLOG"
+            RMFA="$VQ/rm/chordata.fa.masked"
+            [[ -s "$RMFA" ]] || { RMFA=""; echo "RepeatMasker: no repeats found" >> "$MASKLOG"; }
+        else
+            echo "RepeatMasker: FAILED, dust only (see rm/rm.log)" >> "$MASKLOG"
+        fi
+        leave_env
+    else
+        echo "RepeatMasker: not available, dust only" >> "$MASKLOG"
+    fi
+    run_py followup_tables.py merge-masks --dust "$VQ/chordata.dust.fa" ${RMFA:+--repeatmasker "$RMFA"} \
+        --out "$VQ/chordata.masked.fa" | tee -a "$MASKLOG"
+    ;;
 
-done
+vert_panel_build)
+    VERT_PANEL_DIR="${VERT_PANEL_DIR:-$STAGING_ROOT/taxdb/vert_nuc3}"
+    mkdir -p "$VERT_PANEL_DIR"
+    if [[ -s "$VERT_PANEL_DIR/vert_nuc3.nal" || -s "$VERT_PANEL_DIR/vert_nuc3.nsq" ]] && ! is_forced; then
+        log "Vertebrate panel exists: $VERT_PANEL_DIR"; continue
+    fi
+    VERT_PANEL_PREVIOUS="${VERT_PANEL_PREVIOUS:-}" VERT_PANEL_CACHE_DIRS="${VERT_PANEL_CACHE_DIRS:-}" \
+        run_py vert_panel_build.py "${VERT_PANEL_SPECIES:-$CONFIG_DIR/vertebrate_panel_species.tsv}" "$VERT_PANEL_DIR"
+    if ! command -v makeblastdb >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    makeblastdb -in "$VERT_PANEL_DIR/vert_nuc3.fasta" -dbtype nucl -out "$VERT_PANEL_DIR/vert_nuc3"
+    ;;
 
-log "Created: $OUT"
+vert_panel_gate)
+    VERT_PANEL_DIR="${VERT_PANEL_DIR:-$STAGING_ROOT/taxdb/vert_nuc3}"
+    VQ="$OUTPUT_DIR/vertebrate/query"; VG="$OUTPUT_DIR/vertebrate/panel_gate"; mkdir -p "$VG"
+    for F in query_contigs.fa query_contigs.meta.tsv chordata.masked.fa; do
+        [[ -s "$VQ/$F" ]] || { log "ERROR: $VQ/$F missing (run chordata_query)"; exit 1; }
+    done
+    if ! command -v blastn >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    # A: every query contig (Chordata + controls), unmasked: control false positives.
+    if [[ ! -s "$VG/gate_summary.tsv" ]] || is_forced; then
+        blastn -query "$VQ/query_contigs.fa" -db "$VERT_PANEL_DIR/vert_nuc3" \
+            -outfmt '6 qseqid sseqid pident length qlen qstart qend qcovs qcovhsp evalue bitscore' \
+            -perc_identity 60 -evalue 1e-10 -max_target_seqs 100 -num_threads "$THREADS" -out "$VG/hits_full.tsv.part"
+        mv -- "$VG/hits_full.tsv.part" "$VG/hits_full.tsv"
+        run_py vert_gate.py "$VG/hits_full.tsv" "$VQ/query_contigs.meta.tsv" \
+            "$VG/gated_pairs.tsv" "$VG/gated_contigs.tsv" "$VG/gate_summary.tsv"
+    fi
+    # B: masked Chordata contigs: identity at the single best locus.
+    if [[ ! -s "$VG/best_locus_masked.tsv" ]] || is_forced; then
+        blastn -query "$VQ/chordata.masked.fa" -db "$VERT_PANEL_DIR/vert_nuc3" -lcase_masking \
+            -outfmt '6 qseqid sseqid pident length qlen qstart qend qcovs qcovhsp evalue bitscore sstart send' \
+            -perc_identity 60 -evalue 1e-10 -max_target_seqs 100 -num_threads "$THREADS" -out "$VG/hits_masked.tsv.part"
+        mv -- "$VG/hits_masked.tsv.part" "$VG/hits_masked.tsv"
+        OLD="${VERT_PREVIOUS_GATE:-}"
+        if [[ -z "$OLD" || ! -s "$OLD" ]]; then
+            OLD="$VG/previous_gate_stub.tsv"
+            printf 'contig\tbest_species\tcov_frac\twmean_identity\tverdict\n' > "$OLD"
+        fi
+        run_py vert_best_locus.py "$VG/hits_masked.tsv" "$VQ/query_contigs.meta.tsv" "$OLD" \
+            "$VQ/chordata.masked.fa" masked "$VG/best_locus_masked.tsv.part"
+        mv -- "$VG/best_locus_masked.tsv.part" "$VG/best_locus_masked.tsv"
+    fi
+    log "Gate summary: $VG/gate_summary.tsv; best locus: $VG/best_locus_masked.tsv"
+    ;;
 
-;;
+vert_colinearity)
+    VERT_PANEL_DIR="${VERT_PANEL_DIR:-$STAGING_ROOT/taxdb/vert_nuc3}"
+    VQ="$OUTPUT_DIR/vertebrate/query"; VG="$OUTPUT_DIR/vertebrate/panel_gate"
+    O="$OUTPUT_DIR/vertebrate/colinearity"; mkdir -p "$O"
+    GATED="$VG/gated_contigs.tsv"; SCORER="$HELPER_DIR/v4b_colinearity_r2.py"
+    [[ -s "$GATED" ]] || { log "ERROR: $GATED missing (run vert_panel_gate)"; exit 1; }
+    # The scorer must be the reviewed round-2 version, byte for byte.
+    WANT_SHA="${VERT_SCORER_SHA256:-01dddef1613b2ec2dc90fc9b57df197a81c16900f260a0b8d43d785617336fd7}"
+    GOT_SHA=$(sha256sum "$SCORER" | cut -d' ' -f1)
+    [[ "$GOT_SHA" == "$WANT_SHA" ]] || { log "ERROR: scorer hash $GOT_SHA != $WANT_SHA"; exit 1; }
+    HDR=$(head -1 "$GATED")
+    [[ $(cut -f5 <<< "$HDR") == best_species && $(cut -f6 <<< "$HDR") == cov_frac ]] \
+        || { log "ERROR: unexpected gate columns: $HDR"; exit 1; }
+    # contigs passing the gate (best_species != NA, cov_frac >= 0.5), all groups, unmasked sequence
+    awk -F'\t' 'NR>1 && $5!="NA" && $6+0>=0.5 {print $1}' "$GATED" | sort -u > "$O/contigs.txt"
+    NSEL=$(wc -l < "$O/contigs.txt")
+    (( NSEL > 0 )) || { log "No contig passed the gate; nothing to test"; continue; }
+    awk 'NR==FNR{keep[$1]=1; next} /^>/{p=(substr($1,2) in keep)} p' "$O/contigs.txt" "$VQ/query_contigs.fa" > "$O/contigs.fa"
+    [[ $(grep -c '^>' "$O/contigs.fa") -eq "$NSEL" ]] || { log "ERROR: sequence count differs from $NSEL selected contigs"; exit 1; }
+    if ! command -v blastn >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    if [[ ! -s "$O/hits.tsv" ]] || is_forced; then
+        blastn -query "$O/contigs.fa" -db "$VERT_PANEL_DIR/vert_nuc3" \
+            -outfmt '6 qseqid sseqid pident length qlen qstart qend sstart send sstrand slen evalue bitscore' \
+            -perc_identity 60 -evalue 1e-10 -max_target_seqs 100 -num_threads "$THREADS" -out "$O/hits.tsv.part"
+        mv -- "$O/hits.tsv.part" "$O/hits.tsv"
+    fi
+    run_py pipeline_meta.py --metadata "$METADATA" libs > "$O/libs.tsv"
+    run_py v4b_colinearity_r2.py --hits "$O/hits.tsv" --gated "$GATED" --libs "$O/libs.tsv" --out-prefix "$O/v4b"
+    run_py followup_tables.py v4b-summary --per-contig "$O/v4b_per_contig.tsv" \
+        --summary "$O/v4b_summary.tsv" --out "$O/v4b_summary_named.tsv"
+    if [[ -s "$VERT_PANEL_DIR/panel_v3_audit.tsv" ]]; then
+        run_py followup_tables.py v4b-annotate --per-contig "$O/v4b_per_contig.tsv" \
+            --audit "$VERT_PANEL_DIR/panel_v3_audit.tsv" --out "$O/v4b_per_contig_annot.tsv"
+    else
+        log "WARNING: no panel audit table; per-contig results not annotated"
+    fi
+    ;;
 
+# Array task 1 = megablast, 2 = dc-megablast (or BLAST_TASK=...).
+chordata_blastn)
+    NT_DIR="${NT_DIR:-$SHARED_DB_ROOT/NCBI_nt}"
+    VQ="$OUTPUT_DIR/vertebrate/query"; O="$OUTPUT_DIR/vertebrate/blast_nt"; mkdir -p "$O"
+    Q="$VQ/chordata.masked.fa"
+    TASKS=(megablast dc-megablast)
+    TASK="${BLAST_TASK:-${TASKS[$(( ${SLURM_ARRAY_TASK_ID:-1} - 1 ))]}}"
+    [[ -s "$Q" ]] || { log "ERROR: $Q missing (run chordata_query)"; exit 1; }
+    NQ=$(grep -c '^>' "$Q")
+    if ! command -v blastn >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    export BLASTDB="$NT_DIR"
+    blastn -task "$TASK" -query "$Q" -db "$NT_DIR/nt" -lcase_masking -evalue 1e-10 -max_target_seqs 100 \
+        -num_threads "$THREADS" -out "$O/$TASK.part" \
+        -outfmt '7 qseqid qlen sacc pident length qstart qend sstart send evalue bitscore qcovs qcovhsp staxids stitle'
+    grep -q "^# BLAST processed $NQ queries" "$O/$TASK.part" || { log "ERROR: BLAST output incomplete for $TASK"; exit 1; }
+    grep -v '^#' "$O/$TASK.part" > "$O/$TASK.tsv" || true
+    run_py blast_best_hits.py --mode blastn --hits "$O/$TASK.tsv" --query "$Q" \
+        --names "$NT_DIR/names.dmp" --nodes "$NT_DIR/nodes.dmp" \
+        --meta "$VQ/query_contigs.meta.tsv" --blank-samples "$BLANK_SAMPLES" \
+        --out "$O/${TASK}_best_per_contig.tsv"
+    gzip -f -- "$O/$TASK.tsv"; rm -f -- "$O/$TASK.part"
+    log "chordata_blastn $TASK: $NQ contigs -> $O/${TASK}_best_per_contig.tsv"
+    ;;
+
+chordata_blastx)
+    VQ="$OUTPUT_DIR/vertebrate/query"; O="$OUTPUT_DIR/vertebrate/blastx_nr"; mkdir -p "$O"
+    Q="$VQ/chordata.fa"
+    DMND="${CAT_DMND:-$(ls "$CAT_DB_ROOT"/db/*.dmnd 2>/dev/null | head -1 || true)}"
+    A2T="${CAT_ACC2TAXID:-$(ls "$CAT_DB_ROOT"/db/*.fastaid2LCAtaxid 2>/dev/null | head -1 || true)}"
+    [[ -s "$Q" ]] || { log "ERROR: $Q missing (run chordata_query)"; exit 1; }
+    [[ -s "$DMND" ]] || { log "ERROR: DIAMOND database not found in $CAT_DB_ROOT/db"; exit 1; }
+    command -v diamond >/dev/null || load_module "${DIAMOND_MODULE:-DIAMOND/2.1.11-GCC-13.3.0}"
+    TMPD=$(mktemp -d "$O/.tmp.XXXXXX")
+    diamond blastx -q "$Q" -d "$DMND" -o "$O/blastx_hits.tsv" -p "$THREADS" \
+        --more-sensitive --evalue 1e-5 --max-target-seqs 25 --range-culling \
+        --block-size 6 --index-chunks 1 --tmpdir "$TMPD" \
+        --outfmt 6 qseqid sseqid pident length qlen qstart qend slen evalue bitscore qcovhsp stitle
+    rm -rf -- "$TMPD"
+    run_py blast_best_hits.py --mode blastx --hits "$O/blastx_hits.tsv" --query "$Q" \
+        --names "$CAT_TAX/names.dmp" --nodes "$CAT_TAX/nodes.dmp" ${A2T:+--acc2taxid "$A2T"} \
+        --meta "$VQ/query_contigs.meta.tsv" --blank-samples "$BLANK_SAMPLES" \
+        --out "$O/blastx_best_per_contig.tsv"
+    gzip -f -- "$O/blastx_hits.tsv"
+    ;;
+
+# Array task 1 = 150 bp pieces of each contig (read-like), 2 = whole contigs (or SEQIDIST_MODE=...).
+chordata_seqidist)
+    NT_DIR="${NT_DIR:-$SHARED_DB_ROOT/NCBI_nt}"
+    VQ="$OUTPUT_DIR/vertebrate/query"; O="$OUTPUT_DIR/vertebrate/seqidist_nt"; mkdir -p "$O"
+    MODES=(pieces150 contigs)
+    NAME="${SEQIDIST_MODE:-${MODES[$(( ${SLURM_ARRAY_TASK_ID:-1} - 1 ))]}}"
+    SRC="$VQ/chordata.masked.fa"; Q="$O/$NAME.fa"
+    [[ -s "$SRC" ]] || { log "ERROR: $SRC missing (run chordata_query)"; exit 1; }
+    JOIN=(); [[ "$NAME" == contigs ]] && JOIN=(--join)
+    if [[ "$NAME" == pieces150 ]]; then
+        run_py seqidist_profile.py tile --query "$SRC" --out "$Q" --size 150
+    else
+        cp -- "$SRC" "$Q"
+    fi
+    NQ=$(grep -c '^>' "$Q")
+    if ! command -v blastn >/dev/null; then use_env "${BLAST_ENV:-mito_env}"; fi
+    export BLASTDB="$NT_DIR"
+    blastn -task megablast -query "$Q" -db "$NT_DIR/nt" -lcase_masking -perc_identity 80 -evalue 1e-10 \
+        -max_target_seqs 500 -num_threads "$THREADS" -out "$O/$NAME.part" \
+        -outfmt '7 qseqid qlen sacc staxids pident nident length qstart qend sstart send evalue bitscore'
+    grep -q "^# BLAST processed $NQ queries" "$O/$NAME.part" || { log "ERROR: BLAST output incomplete for $NAME"; exit 1; }
+    grep -v '^#' "$O/$NAME.part" > "$O/$NAME.tsv" || true
+    run_py seqidist_profile.py profile --query "$Q" --hits "$O/$NAME.tsv" \
+        --names "$NT_DIR/names.dmp" --nodes "$NT_DIR/nodes.dmp" --merged "$NT_DIR/merged.dmp" \
+        "${JOIN[@]}" --blank-samples "$BLANK_SAMPLES" --out "$O/$NAME"
+    gzip -f -- "$O/$NAME.tsv"; rm -f -- "$O/$NAME.part"
+    ;;
 
 # ============================================================
 # DEFAULT
